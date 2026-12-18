@@ -784,6 +784,34 @@
   padding: 0;
 }
 
+.visual-card-writer-card .visual-card-writer-card-body.vcw-native-host {
+  padding: 0;
+  overflow: hidden;
+}
+
+.vcw-native-editor .markdown-source-view.mod-cm6 {
+  --file-margins: 12px 16px;
+  --file-line-width: 100%;
+  --h1-size: 1.32em;
+  --h2-size: 1.24em;
+  --h3-size: 1.18em;
+  --h4-size: 1.1em;
+  height: auto;
+}
+
+.vcw-native-editor .markdown-source-view.mod-cm6 .cm-scroller {
+  padding: 14px 18px 16px;
+}
+
+.vcw-native-editor .markdown-source-view.mod-cm6 .cm-content {
+  padding-bottom: 0;
+}
+
+.vcw-native-editor .markdown-source-view.mod-cm6 .cm-sizer {
+  min-width: 0;
+  width: 100%;
+}
+
 .visual-card-writer-editor-host .cm-editor {
   max-height: min(70vh, 900px);
   color: var(--text-normal);

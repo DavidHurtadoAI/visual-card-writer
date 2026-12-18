@@ -11,7 +11,8 @@ const context = await esbuild.context({
   absWorkingDir: projectDirectory,
   entryPoints: [path.join(projectDirectory, "main.ts")],
   bundle: true,
-  external: ["obsidian", "electron", ...builtinModules],
+  // Share the host's CM facets and effects with the embedded Obsidian editor.
+  external: ["obsidian", "electron", "@codemirror/state", "@codemirror/view", ...builtinModules],
   format: "cjs",
   target: "es2018",
   platform: "browser",
