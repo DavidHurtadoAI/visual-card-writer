@@ -19,6 +19,12 @@ export class VisualCardWriterSettingTab extends PluginSettingTab {
 
   getSettingDefinitions(): { name: string; desc: string; render: (setting: Setting) => void }[] {
     return [{
+      name: "Use the Obsidian editor inside cards (experimental)",
+      desc: "Applies the next time you edit a card with the pencil or Enter. Turn off to use the basic editor.",
+      render: (setting) => { setting.addToggle((toggle) => toggle
+        .setValue(this.plugin.nativeCardEditor)
+        .onChange((enabled) => this.plugin.setNativeCardEditor(enabled))); }
+    }, {
       name: "Card double-click action",
       desc: "Choose which editor opens when you double-click a card.",
       render: (setting) => { setting.addDropdown((dropdown) => dropdown

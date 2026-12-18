@@ -17,7 +17,8 @@ import {
   syntaxHighlighting
 } from "@codemirror/language";
 import { highlightSelectionMatches, searchKeymap } from "@codemirror/search";
-import { EditorState } from "@codemirror/state";
+import { EditorState, Prec } from "@codemirror/state";
+import { mountNativeEditor, type NativeCardEditor } from "./native-editor";
 import {
   crosshairCursor,
   drawSelection,
@@ -97,6 +98,7 @@ export class VisualCardWriterView extends TextFileView {
   private parsed: CardDocument = { structure: "headings", cards: [], roots: [], issues: [], prologue: "" };
   private selectedCardId: string | null = null;
   private editor: EditorView | null = null;
+  private nativeEditor: NativeCardEditor | null = null;
   private editingCardId: string | null = null;
   private editingRangeStart = 0;
   private editingRangeEnd = 0;
@@ -156,7 +158,7 @@ export class VisualCardWriterView extends TextFileView {
     leaf: WorkspaceLeaf,
     private readonly sessions: DocumentSessionRegistry,
     private readonly focusDimming: FocusDimmingController,
-    private readonly getEditingPreferences: () => { action: CardDoubleClickAction; location: MarkdownOpenLocation }
+    private readonly getEditingPreferences: () => { action: CardDoubleClickAction; location: MarkdownOpenLocation; native: boolean }
   ) {
     super(leaf);
     this.focusDimmingEnabled = focusDimming.get();
@@ -407,6 +409,7 @@ export class VisualCardWriterView extends TextFileView {
     }
     if (this.editor) {
       await this.finishEditing(true);
+      if (this.editor) return;
     }
     this.selectedCardId = cardId;
     const card = this.cardById(cardId);
@@ -423,6 +426,7 @@ export class VisualCardWriterView extends TextFileView {
       throw new Error(`Cannot find a DOM host for ${cardId}.`);
     }
     host.empty();
+    this.updateSelectionPresentation();
     host.addClass("visual-card-writer-editor-host");
     this.cardElement(cardId)?.addClass("is-editing");
 
@@ -434,7 +438,57 @@ export class VisualCardWriterView extends TextFileView {
     this.pendingSessionSnapshot = null;
     const requiredPrefix = card.kind === "heading" ? `${"#".repeat(card.level)} ` : null;
 
-    this.editor = new EditorView({
+    const shared = [
+      EditorState.transactionFilter.of((transaction) => {
+        if (!transaction.docChanged) {
+          return transaction;
+        }
+        const fragment = transaction.newDoc.toString();
+        if (requiredPrefix && !fragment.startsWith(requiredPrefix)) {
+          new Notice(`The structural ${requiredPrefix.trim()} prefix is protected in this editor.`);
+          return [];
+        }
+        const candidate =
+          this.data.slice(0, this.editingRangeStart) +
+          fragment +
+          this.data.slice(this.editingRangeEnd);
+        if (hasBlockingIssues(this.parseDocument(candidate))) {
+          new Notice("That edit would create an invalid ATX hierarchy.");
+          return [];
+        }
+        return transaction;
+      }),
+      EditorView.updateListener.of((update) => {
+        if (!update.docChanged || this.applyingSessionUpdate || this.sessionConflict) {
+          return;
+        }
+        const fragment = update.state.doc.toString();
+        const activeCard = this.editingCard();
+        if (!activeCard) {
+          return;
+        }
+        this.data = replaceCardFragment(this.data, activeCard, fragment);
+        this.editingRangeEnd = this.editingRangeStart + fragment.length;
+        this.session?.commit(this.data, this, "local");
+        this.requestSave();
+        this.scheduleBlockButtonUpdate();
+      }),
+      Prec.highest(keymap.of([
+        {
+          key: "Mod-Enter",
+          run: () => { void this.finishEditing(true); return true; }
+        },
+        {
+          key: "Escape",
+          run: () => { void this.finishEditing(true); return true; }
+        }
+      ]))
+    ];
+    this.nativeEditor = this.file && this.getEditingPreferences().native
+      ? mountNativeEditor(this.app, host, this.file, card.markdown, shared, () => { void this.finishEditing(true); })
+      : null;
+    if (this.nativeEditor) host.addClass("vcw-native-host");
+    this.editor = this.nativeEditor?.cm ?? new EditorView({
       parent: host,
       state: EditorState.create({
         doc: card.markdown,
@@ -453,55 +507,8 @@ export class VisualCardWriterView extends TextFileView {
           highlightSelectionMatches(),
           markdown(),
           essentialLivePreview(),
-          EditorState.transactionFilter.of((transaction) => {
-            if (!transaction.docChanged) {
-              return transaction;
-            }
-            const fragment = transaction.newDoc.toString();
-            if (requiredPrefix && !fragment.startsWith(requiredPrefix)) {
-              new Notice(`The structural ${requiredPrefix.trim()} prefix is protected in this editor.`);
-              return [];
-            }
-            const candidate =
-              this.data.slice(0, this.editingRangeStart) +
-              fragment +
-              this.data.slice(this.editingRangeEnd);
-            if (hasBlockingIssues(this.parseDocument(candidate))) {
-              new Notice("That edit would create an invalid ATX hierarchy.");
-              return [];
-            }
-            return transaction;
-          }),
-          EditorView.updateListener.of((update) => {
-            if (!update.docChanged || this.applyingSessionUpdate) {
-              return;
-            }
-            const fragment = update.state.doc.toString();
-            const activeCard = this.editingCard();
-            if (!activeCard) {
-              return;
-            }
-            this.data = replaceCardFragment(this.data, activeCard, fragment);
-            this.editingRangeEnd = this.editingRangeStart + fragment.length;
-            this.session?.commit(this.data, this, "local");
-            this.requestSave();
-            this.scheduleBlockButtonUpdate();
-          }),
+          ...shared,
           keymap.of([
-            {
-              key: "Mod-Enter",
-              run: () => {
-                void this.finishEditing(true);
-                return true;
-              }
-            },
-            {
-              key: "Escape",
-              run: () => {
-                void this.finishEditing(true);
-                return true;
-              }
-            },
             indentWithTab,
             ...defaultKeymap,
             ...historyKeymap,
@@ -923,6 +930,7 @@ export class VisualCardWriterView extends TextFileView {
     this.cancelCardTransition();
     if (this.editor && this.editingCardId !== cardId) {
       await this.finishEditing(true);
+      if (this.editor) return;
     }
     this.selectedCardId = cardId;
     this.updateSelectionPresentation();
@@ -1322,7 +1330,7 @@ export class VisualCardWriterView extends TextFileView {
       return false;
     }
     body.empty();
-    body.removeClass("visual-card-writer-editor-host");
+    body.removeClass("visual-card-writer-editor-host", "vcw-native-host");
     this.cardElement(cardId)?.removeClass("is-editing");
     try {
       await MarkdownRenderer.render(this.app, card.markdown, body, this.file?.path ?? "", this.renderComponent);
@@ -1923,7 +1931,12 @@ export class VisualCardWriterView extends TextFileView {
     if (!this.editor) {
       return;
     }
-    this.editor.destroy();
+    if (this.nativeEditor) {
+      this.nativeEditor.dispose();
+      this.nativeEditor = null;
+    } else {
+      this.editor.destroy();
+    }
     this.editor = null;
     this.editingCardId = null;
     this.editingBaseMarkdown = "";

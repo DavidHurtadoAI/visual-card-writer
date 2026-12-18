@@ -13,6 +13,15 @@ export default class VisualCardWriterPlugin extends Plugin {
     return this.settingsData.cardDoubleClickAction === "obsidian" ? "obsidian" : "embedded";
   }
 
+  get nativeCardEditor(): boolean {
+    return this.settingsData.nativeCardEditor !== false;
+  }
+
+  async setNativeCardEditor(enabled: boolean): Promise<void> {
+    this.settingsData.nativeCardEditor = enabled;
+    await this.saveData(this.settingsData);
+  }
+
   get markdownOpenLocation(): MarkdownOpenLocation {
     return this.settingsData.markdownOpenLocation === "right" ? "right" : "tab";
   }
@@ -44,7 +53,7 @@ export default class VisualCardWriterPlugin extends Plugin {
       (leaf) => new VisualCardWriterView(leaf, this.sessions, {
         get: () => this.focusDimmingEnabled,
         set: (enabled) => this.setFocusDimmingEnabled(enabled)
-      }, () => ({ action: this.cardDoubleClickAction, location: this.markdownOpenLocation }))
+      }, () => ({ action: this.cardDoubleClickAction, location: this.markdownOpenLocation, native: this.nativeCardEditor }))
     );
 
     this.addRibbonIcon("gallery-horizontal-end", "Open current note in Visual Card Writer", () => {
