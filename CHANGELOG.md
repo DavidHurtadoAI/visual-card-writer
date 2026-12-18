@@ -2,6 +2,13 @@
 
 All notable changes to Visual Card Writer will be documented here.
 
+## 0.3.0
+
+- Write directly in a card with Obsidian’s editor. Click the pencil or press Enter to use link suggestions, formatting shortcuts and Live Preview for tables, images, tasks and callouts.
+- Keep your existing double-click behavior and save edits to the selected fragment of the same Markdown note.
+- Highlight the card you are editing, including when you start from its pencil button.
+- The new editor is experimental and enabled by default. It uses an internal Obsidian component tested on desktop 1.16.1. If initialization fails, the basic editor takes over. You can also switch it off under Settings → Visual Card Writer.
+
 ## 0.2.2
 
 - Keep arrow keys, Enter and editing shortcuts inside the embedded editor instead of triggering card navigation or creation.

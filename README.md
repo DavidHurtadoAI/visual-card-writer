@@ -1,6 +1,14 @@
 # Visual Card Writer
 
-## Important update — 0.2.0
+## New in 0.3.0 — Obsidian’s editor inside your cards
+
+Select a card and press **Enter**, or click its **pencil**. Type `[[` to search for a note. With Live Preview enabled, you can see tasks, callouts, tables and images while you write. Press **Esc** to return to the card. Your double-click preference stays the same.
+
+Only the active card needs an editor. The plugin saves your edits back to the corresponding part of the original Markdown note. You can try it on an individual paragraph or on a whole section. No conversion or additional file is needed.
+
+This feature is experimental and enabled by default. It uses an internal Obsidian component tested on desktop 1.16.1. If the component cannot be initialized, the basic editor takes over. To switch back manually, turn off **Settings → Visual Card Writer → Use the Obsidian editor inside cards (experimental)** and reopen the card.
+
+## Sections and text blocks
 
 Visual Card Writer now lets you move between complete sections and individual **text blocks**, using one expand/collapse arrow on each heading. There is no separate mode to enable.
 
@@ -32,7 +40,7 @@ _GIF showing the UI in action_
 - Expand or collapse individual branches, or reveal and fold the complete document from the toolbar.
 - Reveal text blocks within a section with the same arrow, and drag blocks within or between sections.
 - Create child and sibling cards without leaving the visual editor.
-- Edit cards with an embedded CodeMirror 6 editor and essential Live Preview.
+- Edit cards with Obsidian’s embedded editor or the optional basic editor.
 - Optionally double-click a card to open its heading in Obsidian's standard editor, in a new tab or a pane to the right while keeping the card view open.
 - Resize complete columns horizontally and individual cards vertically.
 - Pan, scroll in both directions, and zoom without losing the current visual context, including while dragging a card.
@@ -232,7 +240,7 @@ Moves update the original Markdown file. Block text and indentation are retained
 - Desktop only.
 - Text blocks use completely empty lines as boundaries, including inside structured Markdown; use the collapsed section view for lists or code blocks with empty internal lines.
 - New-heading and heading-repair controls require text block cards to be collapsed. Dragging existing headings and blocks works while they are expanded.
-- Live Preview covers the essential inline Markdown constructs; images, embeds, callouts, and complex block widgets remain source Markdown while editing.
+- The basic editor previews inline formatting. Images, embeds, callouts and complex widgets remain Markdown source in that editor.
 - Skipped heading levels are inferred from the nearest preceding shallower heading and remain visible as local, repairable hints.
 - The plugin is under active development and its interaction details may still change.
 
