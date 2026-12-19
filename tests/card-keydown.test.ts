@@ -48,6 +48,23 @@ describe("card keydown handling", () => {
   const first = parsed.cards.find((card) => card.title === "First")!;
   const siblings = parsed.cards.filter((card) => card.parentId === first.parentId).map((card) => card.id);
 
+  it.each([["horizontal", "ArrowLeft", "ArrowRight"], ["vertical", "ArrowUp", "ArrowDown"]])(
+    "navigates the permanent Structure tree in %s without folding it",
+    (layoutOrientation, parent, child) => {
+      vi.stubGlobal("Node", FakeNode);
+      const doc = parseCardDocument("# Root\n## Parent\n### Child");
+      const branch = doc.cards[1];
+      const view = Object.assign(harness(() => false), {
+        layoutOrientation, cardMode: "structure", collapsedCardIds: new Set<string>(), toggleCardCollapsed: vi.fn()
+      });
+      view.handleCardKeydown(keydown(parent, new FakeNode()), branch, [branch.id]);
+      view.collapsedCardIds.add(branch.id);
+      view.handleCardKeydown(keydown(child, new FakeNode()), branch, [branch.id]);
+      expect(view.selectCard.mock.calls).toEqual([["card-0"], ["card-2"]]);
+      expect(view.toggleCardCollapsed).not.toHaveBeenCalled();
+    }
+  );
+
   it.each([
     ["ArrowDown", {}],
     ["ArrowUp", {}],

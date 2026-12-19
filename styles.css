@@ -1,9 +1,39 @@
 .visual-card-writer-view .view-content {
+  position: relative;
   padding: 0;
   overflow: hidden;
 }
 
+.visual-card-writer-view .vcw-search {
+  position: absolute;
+  top: 50px;
+  right: 12px;
+  z-index: 8;
+  display: flex;
+  align-items: center;
+  max-width: calc(100% - 24px);
+  gap: 4px;
+  padding: 6px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--radius-m);
+  background: var(--background-primary);
+  box-shadow: var(--shadow-s);
+}
+
+.vcw-search input {
+  min-width: 0;
+  width: 200px;
+}
+
+.vcw-search-count {
+  white-space: nowrap;
+  font-size: var(--font-ui-small);
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
 .visual-card-writer-navigation {
+  container: vcw-nav / inline-size;
   display: flex;
   align-items: center;
   height: 44px;
@@ -14,12 +44,64 @@
 .visual-card-writer-view .visual-card-writer-toolbar {
   display: flex;
   align-items: center;
-  justify-content: flex-end;
+  justify-content: safe flex-end;
   flex: 0 1 auto;
   min-width: 0;
   padding: 4px 12px;
   gap: 10px;
   overflow-x: auto;
+}
+
+.visual-card-writer-modes {
+  display: inline-flex;
+  flex: none;
+  gap: 2px;
+  padding: 3px;
+  background: var(--background-secondary);
+  border-radius: var(--radius-m);
+}
+
+.visual-card-writer-modes button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 25px;
+  padding: 0 8px;
+  color: var(--text-muted);
+  background: transparent;
+  border: none;
+  border-radius: var(--radius-s);
+  box-shadow: none;
+  font-size: var(--font-ui-smaller);
+}
+
+.visual-card-writer-modes button:hover {
+  background: var(--background-modifier-hover);
+  color: var(--text-normal);
+}
+
+.visual-card-writer-modes button[aria-pressed="true"] {
+  background: var(--interactive-accent);
+  color: var(--text-on-accent);
+}
+
+.visual-card-writer-modes svg {
+  display: block;
+  width: 14px;
+  height: 14px;
+}
+
+@container vcw-nav (max-width: 700px) {
+  .visual-card-writer-view .visual-card-writer-toolbar {
+    gap: 4px;
+    padding-inline: 5px;
+  }
+  .visual-card-writer-modes .vcw-mode-label {
+    display: none;
+  }
+  .visual-card-writer-navigation .visual-card-writer-breadcrumb {
+    padding-inline: 4px;
+  }
 }
 
 .visual-card-writer-orientation-toggle {
@@ -133,40 +215,9 @@
 }
 
 
-.visual-card-writer-render-busy {
-  position: absolute;
-  z-index: 2;
-  inset: 0;
-  display: grid;
-  place-items: center;
-  background: color-mix(in srgb, var(--background-secondary) 88%, transparent);
-  pointer-events: none;
-  opacity: 1;
-  transition: opacity 140ms ease, visibility 140ms ease;
-}
-
-.visual-card-writer-columns.is-laid-out .visual-card-writer-render-busy {
-  visibility: hidden;
-  opacity: 0;
-}
-
-.visual-card-writer-render-spinner {
-  width: 34px;
-  height: 34px;
-  box-shadow: 0 0 0 6px color-mix(in srgb, var(--background-primary) 72%, transparent);
-  border: 3px solid color-mix(in srgb, var(--text-muted) 28%, transparent);
-  border-top-color: var(--interactive-accent);
-  border-radius: 50%;
-  animation: visual-card-writer-spin 720ms linear infinite;
-}
-
-@keyframes visual-card-writer-spin {
-  to {
-    transform: rotate(360deg);
-  }
-}
 .visual-card-writer-scene {
   position: relative;
+  overflow: clip;
   width: var(--vcw-scene-width, auto);
   height: var(--vcw-scene-height, auto);
   min-width: 1px;
@@ -175,8 +226,8 @@
 
 .visual-card-writer-surface {
   position: absolute;
-  top: 0;
-  left: 0;
+  top: var(--vcw-inset-y, 0px);
+  left: var(--vcw-inset-x, 0px);
   display: flex;
   align-items: flex-start;
   width: var(--vcw-surface-width, auto);
@@ -218,41 +269,6 @@
   fill: currentColor;
 }
 
-.visual-card-writer-view.is-layout-transitioning .visual-card-writer-columns {
-  pointer-events: none;
-}
-
-.visual-card-writer-transition-overlay {
-  position: fixed;
-  z-index: 3;
-  top: var(--vcw-overlay-top);
-  left: var(--vcw-overlay-left);
-  width: var(--vcw-overlay-width);
-  height: var(--vcw-overlay-height);
-  overflow: hidden;
-  pointer-events: none;
-}
-
-.visual-card-writer-card.visual-card-writer-transition-ghost {
-  position: absolute;
-  z-index: 1;
-  top: var(--vcw-ghost-top);
-  left: var(--vcw-ghost-left);
-  width: var(--vcw-ghost-width);
-  min-width: 0;
-  max-width: none;
-  height: var(--vcw-ghost-height);
-  min-height: 0;
-  margin: 0;
-  overflow: hidden;
-  contain: paint;
-  opacity: var(--vcw-ghost-opacity, 1);
-  pointer-events: none;
-  resize: none;
-  transform-origin: top left;
-  will-change: transform, opacity;
-}
-
 .visual-card-writer-column {
   position: relative;
   z-index: 1;
@@ -286,7 +302,11 @@
   background: var(--background-primary);
   resize: none;
   transition: border-color 120ms ease, box-shadow 120ms ease, transform 120ms ease;
-  cursor: grab;
+  cursor: default;
+}
+
+.visual-card-writer-card-body.markdown-rendered:not(.visual-card-writer-editor-host) a {
+  cursor: inherit;
 }
 
 .visual-card-writer-view.is-layout-vertical .visual-card-writer-surface {
@@ -301,15 +321,6 @@
 .visual-card-writer-view.is-layout-vertical .visual-card-writer-card {
   top: 0;
   left: var(--vcw-card-left, 0);
-}
-
-.visual-card-writer-view.is-layout-transitioning .visual-card-writer-card,
-.visual-card-writer-transition-ghost {
-  transition: none;
-}
-
-.visual-card-writer-card.is-transition-destination-hidden {
-  visibility: hidden;
 }
 
 .visual-card-writer-columns:not(.is-laid-out) .visual-card-writer-surface {
@@ -390,8 +401,8 @@
   cursor: nwse-resize;
 }
 
-.visual-card-writer-columns.is-panning,
-.visual-card-writer-columns.is-panning * {
+.visual-card-writer-view .visual-card-writer-columns.is-panning,
+.visual-card-writer-view .visual-card-writer-columns.is-panning * {
   cursor: grabbing;
   user-select: none;
 }
@@ -565,6 +576,14 @@
   opacity: 0.86;
 }
 
+.visual-card-writer-view.is-focus-dimming-enabled [data-mode="structure"] .visual-card-writer-card.is-active-path {
+  opacity: 0.7;
+}
+
+.visual-card-writer-view.is-focus-dimming-enabled [data-mode="structure"] .visual-card-writer-card.is-next-choice {
+  opacity: 1;
+}
+
 .visual-card-writer-view.is-focus-dimming-enabled .visual-card-writer-card.is-deemphasized {
   border-color: color-mix(in srgb, var(--background-modifier-border) 55%, transparent);
   box-shadow: none;
@@ -594,7 +613,6 @@
 }
 
 .visual-card-writer-view.is-dragging-card .visual-card-writer-card.is-dragging {
-  cursor: grabbing;
   border-color: color-mix(in srgb, var(--interactive-accent) 44%, var(--background-modifier-border));
   border-style: dashed;
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--interactive-accent) 16%, transparent);
@@ -625,7 +643,6 @@
   box-shadow: 0 18px 42px color-mix(in srgb, var(--background-modifier-box-shadow) 70%, transparent), var(--shadow-l);
   filter: saturate(0.72);
   opacity: 0.76;
-  cursor: grabbing;
   pointer-events: none;
   transform: translate3d(var(--vcw-drag-preview-x, -10000px), var(--vcw-drag-preview-y, -10000px), 0) rotate(1deg);
   transform-origin: top left;

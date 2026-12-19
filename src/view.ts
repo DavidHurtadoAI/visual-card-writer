@@ -4,6 +4,7 @@ import {
   Menu,
   Modal,
   Notice,
+  Scope,
   TextFileView,
   WorkspaceLeaf,
   setIcon
@@ -31,10 +32,14 @@ import {
 } from "@codemirror/view";
 import {
   hasBlockingIssues,
+  parseCardDocument,
   reconcileCard,
   replaceCardFragment
 } from "./parser";
-import { getExpandableHeadingIds, parseDisclosureDocument } from "./text-blocks";
+import { cardForDisplay, cardForEditing, getExpandableHeadingIds, parseDisclosureDocument, parseTextBlockDocument, remapFoldedEdit } from "./text-blocks";
+import { branchIds, matchingCards, openPath, readPosition, writePosition } from "./card-tools";
+import type { ViewPosition } from "./card-tools";
+import type { CardMode } from "./text-blocks";
 import { getHierarchyGuidance } from "./hierarchy-guidance";
 import {
   computeBranchAxisLayout,
@@ -52,6 +57,7 @@ import {
   anchoredScrollOffset,
   centeredScrollOffset,
   edgeAutoScrollVelocity,
+  fitBounds,
   resizeWorldDelta,
   scrollAnimationDuration,
   zoomFromWheel
@@ -69,25 +75,25 @@ import type { CardDocument, CardNode, LayoutOrientation, ParseIssue, ViewDiagnos
 
 export const CARD_VIEW_TYPE = "visual-card-writer-view";
 
-export interface FocusDimmingController {
-  get(): boolean;
-  set(enabled: boolean): Promise<void>;
+function cardLink(event: Event): HTMLAnchorElement | null {
+  return (event.target as Element | null)?.closest?.("a") ?? null;
 }
 
-interface CardTransitionItem {
-  id: string;
-  rect: DOMRect;
-  opacity: number;
-  ghost: HTMLElement;
+export interface FocusDimmingController {
+  get(mode: CardMode): boolean;
+  set(mode: CardMode, enabled: boolean): Promise<void>;
+}
+
+interface RenderedBody {
+  markdown: string;
+  body: HTMLElement;
+  component: Component;
 }
 
 interface CardTransitionSnapshot {
   token: number;
   triggerId: string;
-  triggerRect: DOMRect;
-  scrollLeft: number;
-  scrollTop: number;
-  items: CardTransitionItem[];
+  rects: Map<string, DOMRect>;
 }
 
 type LevelJumpIssue = Extract<ParseIssue, { kind: "level-jump" }>;
@@ -102,7 +108,7 @@ export class VisualCardWriterView extends TextFileView {
   private editingCardId: string | null = null;
   private editingRangeStart = 0;
   private editingRangeEnd = 0;
-  private renderComponent: Component | null = null;
+  private bodies = new Map<string, RenderedBody>();
   private renderGeneration = 0;
   private editorMounts = 0;
   private editorDestroys = 0;
@@ -115,20 +121,26 @@ export class VisualCardWriterView extends TextFileView {
   private pendingSessionSnapshot: SessionSnapshot | null = null;
   private columnWidths = new Map<number, number>();
   private cardHeights = new Map<string, number>();
+  // Keep Writing's fold state while Structure shows the complete tree.
   private collapsedCardIds = new Set<string>();
+  private cardMode: CardMode;
   private layoutResizeObserver: ResizeObserver | null = null;
   private layoutAnimationFrame: number | null = null;
   private renderingCardLayoutGeneration: number | null = null;
   private zoomLevel = 1;
+  private positionPath: string | null = null;
+  private pendingPosition?: ViewPosition;
+  private positionTimer?: number;
+  private lastScroll = { left: 0, top: 0 };
+  private spaceHeld = false;
+  private searchBar?: HTMLElement;
+  private searchTimer?: number;
+  private searchIndex = -1;
   private collapseStateInitialized = false;
   private viewportScrollAnimationFrame: number | null = null;
   private cardTransitionToken = 0;
   private cardTransitionAnimations: Animation[] = [];
-  private cardTransitionGhosts: HTMLElement[] = [];
-  private cardTransitionHiddenElements: HTMLElement[] = [];
-  private cardTransitionCleanupTimer: number | null = null;
   private layoutOrientation: LayoutOrientation = "horizontal";
-  private cardTransitionOverlay: HTMLElement | null = null;
   private draggingCardId: string | null = null;
   private dragTargetCardId: string | null = null;
   private dragPlacement: CardMovePlacement | null = null;
@@ -148,8 +160,7 @@ export class VisualCardWriterView extends TextFileView {
   private suppressNextCardClick = false;
   private focusDimmingEnabled = true;
   private focusDimmingButton: HTMLButtonElement | null = null;
-  private markdownLeaf?: WorkspaceLeaf;
-  private markdownLeafLocation?: MarkdownOpenLocation;
+  private readonly markdownLeaves: Partial<Record<MarkdownOpenLocation, WorkspaceLeaf>> = {};
   private openingMarkdown = false;
   private expandableHeadingIds: Set<string> | null = null;
   private blockButtonTimer: number | null = null;
@@ -158,17 +169,37 @@ export class VisualCardWriterView extends TextFileView {
     leaf: WorkspaceLeaf,
     private readonly sessions: DocumentSessionRegistry,
     private readonly focusDimming: FocusDimmingController,
-    private readonly getEditingPreferences: () => { action: CardDoubleClickAction; location: MarkdownOpenLocation; native: boolean }
+    private readonly getEditingPreferences: () => {
+      action: CardDoubleClickAction; location: MarkdownOpenLocation; native: boolean; linkLocation: MarkdownOpenLocation;
+    },
+    private readonly modePreference: { initial: CardMode; remember(mode: CardMode): Promise<void> }
   ) {
     super(leaf);
-    this.focusDimmingEnabled = focusDimming.get();
+    this.scope = new Scope(this.app.scope);
+    this.scope.register(["Mod"], "f", () => {
+      if (this.editor) return true;
+      this.openSearch();
+      return false;
+    });
+    this.cardMode = modePreference.initial;
+    this.focusDimmingEnabled = focusDimming.get(this.cardMode);
+  }
+
+  private displayCard(card: CardNode): CardNode {
+    return cardForDisplay(this.data, this.parsed, card, this.cardMode, this.collapsedCardIds.has(card.id));
   }
 
   private parseDocument(source: string): CardDocument {
+    if (this.cardMode === "structure") return parseCardDocument(source);
     return parseDisclosureDocument(source, this.collapsedCardIds);
   }
 
+  private visibleCards(): CardNode[] {
+    return this.cardMode === "structure" ? this.parsed.cards : getVisibleCards(this.parsed.cards, this.collapsedCardIds);
+  }
+
   private canExpandCard(card: CardNode): boolean {
+    if (this.cardMode === "structure") return false;
     return card.children.length > 0 || (card.kind === "heading" && this.expandableHeadingIds?.has(card.id) === true);
   }
 
@@ -186,14 +217,16 @@ export class VisualCardWriterView extends TextFileView {
       cls: ["visual-card-writer-collapse-toggle", "clickable-icon"],
       attr: {
         "aria-label": collapsed ? "Expand section" : "Collapse section",
-        title: "Expand to show subheadings and split two or more text blocks into cards. Collapse to restore the complete section. A text block is a group of consecutive lines separated by a completely empty line; spaces or tabs alone do not separate blocks."
+        title: collapsed
+          ? "Expand section. Alt-click to expand the entire branch."
+          : "Collapse section. Alt-click to collapse the entire branch."
       }
     });
     setIcon(toggle, collapsed ? "chevron-right" : "chevron-down");
     toggle.addEventListener("click", (event) => {
       event.preventDefault();
       event.stopPropagation();
-      void this.toggleCardCollapsed(card.id);
+      void this.toggleCardCollapsed(card.id, event.altKey);
     });
     toggle.addEventListener("dblclick", (event) => event.stopPropagation());
     toggle.addEventListener("keydown", (event) => event.stopPropagation());
@@ -201,6 +234,7 @@ export class VisualCardWriterView extends TextFileView {
 
   private scheduleBlockButtonUpdate(): void {
     if (this.blockButtonTimer != null) window.clearTimeout(this.blockButtonTimer);
+    if (this.cardMode === "structure") return;
     this.blockButtonTimer = window.setTimeout(() => {
       this.blockButtonTimer = null;
       const next = getExpandableHeadingIds(this.data);
@@ -240,19 +274,31 @@ export class VisualCardWriterView extends TextFileView {
   }
 
   setViewData(data: string, clear: boolean): void {
+    const filePath = this.file?.path;
+    if (this.positionPath && this.positionPath !== filePath) this.clear();
     if (clear) {
       this.destroyEditor();
       this.selectedCardId = null;
     }
-    const filePath = this.file?.path;
     if (!filePath) {
       this.applyDocumentText(data);
       return;
     }
-    if (this.sessionPath !== filePath) {
+    if (this.sessionPath !== filePath || this.positionPath !== filePath) {
       this.deletionHistory.clear();
       this.expandableHeadingIds = null;
-      this.layoutOrientation = "horizontal";
+      this.positionPath = filePath;
+      this.pendingPosition = readPosition(this.app, filePath);
+      if (this.pendingPosition) {
+        const saved = this.pendingPosition;
+        this.cardMode = saved.mode;
+        this.zoomLevel = saved.zoom;
+        this.selectedCardId = saved.selected;
+        this.collapsedCardIds = new Set(saved.collapsed);
+        this.collapseStateInitialized = true;
+        this.refreshFocusDimming();
+      }
+      this.layoutOrientation = this.pendingPosition?.orientation ?? "horizontal";
       this.applyLayoutOrientationClass();
       const existing = this.sessions.get(filePath);
       this.bindSession(filePath, data);
@@ -271,7 +317,45 @@ export class VisualCardWriterView extends TextFileView {
     this.applyDocumentText(nextText);
   }
 
+  private rememberScroll(viewport: HTMLElement): void {
+    // Obsidian can detach the pane before clear(), when scrollLeft and scrollTop both read zero.
+    if (viewport.isConnected && viewport.clientWidth && viewport.clientHeight) {
+      this.lastScroll = { left: viewport.scrollLeft, top: viewport.scrollTop };
+    }
+  }
+
+  private savePosition(): void {
+    if (this.positionTimer != null) window.clearTimeout(this.positionTimer);
+    this.positionTimer = undefined;
+    if (!this.positionPath || this.pendingPosition || this.renderingCardLayoutGeneration != null) return;
+    const viewport = this.contentEl.querySelector<HTMLElement>(".visual-card-writer-columns");
+    if (!viewport || !this.parsed.cards.length) return;
+    this.rememberScroll(viewport);
+    try {
+      writePosition(this.app, {
+        path: this.positionPath, mode: this.cardMode, orientation: this.layoutOrientation,
+        zoom: this.zoomLevel, ...this.lastScroll,
+        selected: this.selectedCardId, collapsed: [...this.collapsedCardIds]
+      });
+    } catch (error) {
+      console.warn("Visual Card Writer could not remember this view", error);
+    }
+  }
+
+  private schedulePositionSave(): void {
+    if (!this.positionPath) return;
+    if (this.positionTimer != null) window.clearTimeout(this.positionTimer);
+    this.positionTimer = window.setTimeout(() => this.savePosition(), 350);
+  }
+
   clear(): void {
+    this.savePosition();
+    this.positionPath = null;
+    this.pendingPosition = undefined;
+    this.lastScroll = { left: 0, top: 0 };
+    this.renderingCardLayoutGeneration = null;
+    this.spaceHeld = false;
+    this.closeSearch(false);
     this.expandableHeadingIds = null;
     if (this.blockButtonTimer != null) window.clearTimeout(this.blockButtonTimer);
     this.blockButtonTimer = null;
@@ -280,8 +364,8 @@ export class VisualCardWriterView extends TextFileView {
     this.clearCardDragState();
     this.renderGeneration += 1;
     this.destroyEditor();
-    this.renderComponent?.unload();
-    this.renderComponent = null;
+    for (const entry of this.bodies.values()) entry.component.unload();
+    this.bodies.clear();
     this.stopCardLayout();
     this.contentEl.empty();
     this.focusDimmingButton = null;
@@ -300,7 +384,19 @@ export class VisualCardWriterView extends TextFileView {
     this.containerEl.addClass("visual-card-writer-view");
     this.contentEl.tabIndex = 0;
     this.applyLayoutOrientationClass();
-    this.setFocusDimmingEnabled(this.focusDimming.get());
+    this.refreshFocusDimming();
+    this.registerDomEvent(this.contentEl.doc, "keydown", event => {
+      if (this.app.workspace.getActiveViewOfType(VisualCardWriterView) !== this || this.editor || event.isComposing) return;
+      if (event.code === "Space" && !event.ctrlKey && !event.metaKey && !event.altKey &&
+        !(event.target as Element)?.closest?.("input,textarea,button,select,[contenteditable=true],.cm-editor")) {
+        event.preventDefault();
+        this.spaceHeld = true;
+      }
+    }, true);
+    this.registerDomEvent(this.contentEl.doc, "keyup", event => {
+      if (event.code === "Space") this.spaceHeld = false;
+    }, true);
+    this.registerDomEvent(this.contentEl.win, "blur", () => { this.spaceHeld = false; });
     this.registerDomEvent(this.contentEl, "click", (event) => this.handleViewClick(event));
     this.registerDomEvent(this.contentEl, "keydown", event => {
       if (this.isInsideActiveEditor(event) || !(event.ctrlKey || event.metaKey) || event.altKey) return;
@@ -325,10 +421,14 @@ export class VisualCardWriterView extends TextFileView {
   }
 
   async toggleFocusDimming(): Promise<void> {
-    await this.focusDimming.set(!this.focusDimmingEnabled);
+    await this.focusDimming.set(this.cardMode, !this.focusDimmingEnabled);
   }
 
-  setFocusDimmingEnabled(enabled: boolean): void {
+  refreshFocusDimming(): void {
+    this.setFocusDimmingEnabled(this.focusDimming.get(this.cardMode));
+  }
+
+  private setFocusDimmingEnabled(enabled: boolean): void {
     this.focusDimmingEnabled = enabled;
     this.containerEl.toggleClass("is-focus-dimming-enabled", enabled);
     this.updateFocusDimmingButton();
@@ -364,11 +464,40 @@ export class VisualCardWriterView extends TextFileView {
     if (this.editor) {
       return;
     }
+    this.savePosition();
     await this.leaf.setViewState({
       type: "markdown",
       state: { file: this.file.path, mode: "source" },
       active: true
     });
+  }
+
+  private async onCardClick(event: MouseEvent, cardId: string): Promise<void> {
+    if (this.consumeSuppressedCardClick(event) || this.isInsideActiveEditor(event) || event.defaultPrevented) return;
+    const link = cardLink(event);
+    if (!link) return this.selectCard(cardId);
+    // Let Obsidian and the browser handle external links and tags without selecting the card.
+    if (!link.classList.contains("internal-link")) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const target = link.dataset.href ?? link.getAttribute("href");
+    const file = this.file;
+    if (!target || !file || event.detail > 1) return;
+    if (this.editor) {
+      await this.finishEditing(true);
+      if (this.editor || this.file !== file) return;
+    }
+    const workspace = this.app.workspace;
+    const destination = this.getEditingPreferences().linkLocation === "right" ? "split" : "tab";
+    try {
+      if (workspace.getActiveViewOfType(VisualCardWriterView) !== this) {
+        workspace.setActiveLeaf(this.leaf, { focus: false });
+      }
+      await workspace.openLinkText(target, file.path, destination, { active: true });
+    } catch (error) {
+      console.error("Visual Card Writer could not open the internal link", error);
+      new Notice("Could not open the linked file in Obsidian.");
+    }
   }
 
   private async onCardDoubleClick(cardId: string): Promise<void> {
@@ -377,6 +506,10 @@ export class VisualCardWriterView extends TextFileView {
       await this.startEditing(cardId);
       return;
     }
+    await this.openMarkdownForCard(cardId, preferences.location);
+  }
+
+  private async openMarkdownForCard(cardId: string, location: MarkdownOpenLocation): Promise<void> {
     if (!this.file || this.openingMarkdown) return;
     this.openingMarkdown = true;
     try {
@@ -386,11 +519,9 @@ export class VisualCardWriterView extends TextFileView {
       if (this.editor || this.file !== file || !original) return;
       const card = reconcileCard(original, this.parsed);
       if (!card) return;
-      this.markdownLeaf = await openCardInMarkdown(
-        this.app.workspace, this.leaf, file, card.range.line, preferences.location,
-        this.markdownLeafLocation === preferences.location ? this.markdownLeaf : undefined
+      this.markdownLeaves[location] = await openCardInMarkdown(
+        this.app.workspace, this.leaf, file, card.range.line, location, this.markdownLeaves[location]
       );
-      this.markdownLeafLocation = preferences.location;
     } catch (error) {
       console.error("Visual Card Writer could not open the Obsidian editor", error);
       new Notice("Could not open the card in Obsidian's editor.");
@@ -412,10 +543,11 @@ export class VisualCardWriterView extends TextFileView {
       if (this.editor) return;
     }
     this.selectedCardId = cardId;
-    const card = this.cardById(cardId);
-    if (!card) {
+    const node = this.cardById(cardId);
+    if (!node) {
       return;
     }
+    const card = cardForEditing(this.displayCard(node), this.data);
 
     let host = this.cardBodyElement(cardId);
     if (!host) {
@@ -542,7 +674,17 @@ export class VisualCardWriterView extends TextFileView {
     const previous = this.editingCard();
     const previousDocument = this.parsed;
     this.destroyEditor();
-    const next = this.parseDocument(this.data);
+    let next = this.parseDocument(this.data);
+    if (previous?.kind === "heading" && this.cardMode === "writing" && this.collapsedCardIds.has(previous.id)) {
+      const remap = remapFoldedEdit(previousDocument, next, previous);
+      if (remap) {
+        this.collapsedCardIds = this.remapCardIdSet(this.collapsedCardIds, remap.mapping);
+        for (const id of remap.inside) this.collapsedCardIds.add(id);
+        this.cardHeights = this.remapCardHeightMap(this.cardHeights, remap.mapping);
+        this.expandableHeadingIds = getExpandableHeadingIds(this.data);
+        next = this.parseDocument(this.data);
+      }
+    }
     this.parsed = next;
     const selectedCard = previous ? reconcileCard(previous, next) : null;
     if (previous) {
@@ -625,17 +767,32 @@ export class VisualCardWriterView extends TextFileView {
       sessionConflict: this.sessionConflict,
       rememberedColumnWidths: this.columnWidths.size,
       rememberedCardHeights: this.cardHeights.size,
-      visibleCards: getVisibleCards(this.parsed.cards, this.collapsedCardIds).length,
-      collapsedCards: this.collapsedCardIds.size,
+      visibleCards: this.visibleCards().length,
+      collapsedCards: this.cardMode === "structure" ? 0 : this.collapsedCardIds.size,
       zoomLevel: this.zoomLevel,
       layoutOrientation: this.layoutOrientation,
       focusDimmingEnabled: this.focusDimmingEnabled
     };
   }
 
-  private async renderView(minBusyMs = 0): Promise<void> {
-    if (this.expandableHeadingIds == null) this.expandableHeadingIds = getExpandableHeadingIds(this.data);
-    else this.scheduleBlockButtonUpdate();
+  private async prepareBody(card: CardNode, markdown: string): Promise<RenderedBody> {
+    const body = createDiv({ cls: ["visual-card-writer-card-body", "markdown-rendered"] });
+    const component = new Component();
+    component.load();
+    try {
+      await MarkdownRenderer.render(this.app, markdown, body, this.file?.path ?? "", component);
+    } catch (error) {
+      body.setText(markdown);
+      console.error("Visual Card Writer could not render " + card.id, error);
+    }
+    return { markdown, body, component };
+  }
+
+  private async renderView(folding = false): Promise<void> {
+    if (this.cardMode !== "structure") {
+      if (this.expandableHeadingIds == null) this.expandableHeadingIds = getExpandableHeadingIds(this.data);
+      else this.scheduleBlockButtonUpdate();
+    }
     if (this.editor) {
       return;
     }
@@ -644,23 +801,62 @@ export class VisualCardWriterView extends TextFileView {
     this.cancelViewportScrollAnimation();
     this.clearCardDragState();
     const previousViewport = this.contentEl.querySelector<HTMLElement>(".visual-card-writer-columns");
-    const previousScrollLeft = previousViewport?.scrollLeft ?? 0;
-    const previousScrollTop = previousViewport?.scrollTop ?? 0;
+    const previousScrollLeft = this.pendingPosition?.left ?? previousViewport?.scrollLeft ?? 0;
+    const previousScrollTop = this.pendingPosition?.top ?? previousViewport?.scrollTop ?? 0;
     const generation = ++this.renderGeneration;
     this.renderingCardLayoutGeneration = generation;
-    this.renderComponent?.unload();
+    // Keep the old scene visible until the changed Markdown is ready. Transfer unchanged
+    // bodies (including embeds) and their Obsidian components in the same paint.
+    const visibleCards = this.visibleCards();
+    const next = new Map<string, RenderedBody>();
+    const pending: Promise<void>[] = [];
+    const created: RenderedBody[] = [];
+    for (const card of visibleCards) {
+      const current = this.cardById(card.id)!;
+      const markdown = this.displayCard(current).markdown;
+      const cached = this.bodies.get(card.id);
+      if (cached?.markdown === markdown && !cached.body.hasClass("visual-card-writer-editor-host")) {
+        next.set(card.id, cached);
+      } else {
+        pending.push(this.prepareBody(current, markdown).then(entry => {
+          next.set(card.id, entry);
+          created.push(entry);
+        }));
+      }
+    }
+    await Promise.all(pending);
+    if (generation !== this.renderGeneration || this.editor) {
+      for (const entry of created) entry.component.unload();
+      this.finishRenderingCardLayout(generation);
+      return;
+    }
+    for (const [id, entry] of this.bodies) {
+      if (next.get(id) !== entry) entry.component.unload();
+    }
+    this.bodies = next;
     this.stopCardLayout();
     this.layoutResizeObserver = new ResizeObserver(() => this.scheduleCardLayout());
-    const component = new Component();
-    component.load();
-    this.renderComponent = component;
-    this.contentEl.empty();
+    const refocusSearch = this.searchBar?.contains(this.contentEl.doc.activeElement);
+    const reuse = folding && previousViewport?.dataset.mode === this.cardMode && !hasBlockingIssues(this.parsed);
+    if (!reuse) {
+      this.contentEl.empty();
+      if (this.searchBar) this.contentEl.appendChild(this.searchBar);
+      this.createNavigation();
+    }
+    this.renderColumns(visibleCards, reuse ? previousViewport : null, generation, previousScrollLeft, previousScrollTop);
+    if (refocusSearch) this.searchBar?.querySelector("input")?.focus({ preventScroll: true });
+  }
 
+  private createNavigation(): void {
     const navigation = this.contentEl.createDiv({ cls: "visual-card-writer-navigation" });
     navigation.createDiv({ cls: "visual-card-writer-breadcrumb" });
     const toolbar = navigation.createDiv({ cls: "visual-card-writer-toolbar" });
+    if (this.parsed.structure === "headings") this.createModeToggle(toolbar);
     this.createOrientationToggle(toolbar);
     this.createFocusDimmingToggle(toolbar);
+    this.toolButton(toolbar, "Find in cards", "search", () => this.openSearch());
+    this.toolButton(toolbar, "Zoom to fit", "scan", () => void this.fitCards());
+    this.toolButton(toolbar, "Focus on branch", "scan-search", () => void this.fitCards(this.selectedCardId));
     if (this.deletionHistory.canUndo(this.data)) {
       const undo = toolbar.createEl("button", { cls: "clickable-icon", attr: { "aria-label": "Undo card deletion", title: "Undo card deletion (Ctrl/Cmd + Z)" } });
       setIcon(undo, "undo-2");
@@ -671,7 +867,7 @@ export class VisualCardWriterView extends TextFileView {
       text: `${Math.round(this.zoomLevel * 100)}%`,
       attr: {
         "aria-label": "Reset card zoom",
-        title: "Middle-drag to pan - Wheel to scroll - Shift + wheel sideways - Ctrl/Cmd + wheel to zoom - Click to reset"
+        title: "Drag the background with the right or middle button to pan - Wheel to scroll - Shift + wheel sideways - Ctrl/Cmd + wheel to zoom - Click to reset"
       }
     });
     zoomButton.addEventListener("click", () => {
@@ -682,36 +878,40 @@ export class VisualCardWriterView extends TextFileView {
       const bounds = viewport.getBoundingClientRect();
       this.setZoomAtViewportPoint(1, viewport, bounds.width / 2, bounds.height / 2);
     });
-    const expandAllButton = toolbar.createEl("button", {
-      cls: ["visual-card-writer-toolbar-button", "clickable-icon"],
-      attr: {
-        "aria-label": "Expand all cards",
-        title: "Expand all cards"
-      }
-    });
-    setIcon(expandAllButton, "maximize-2");
-    expandAllButton.addEventListener("click", (event) => {
-      event.preventDefault();
-      event.stopPropagation();
-      void this.expandAllCards();
-    });
-    const collapseAllButton = toolbar.createEl("button", {
-      cls: ["visual-card-writer-toolbar-button", "clickable-icon"],
-      attr: {
-        "aria-label": "Collapse all cards",
-        title: "Collapse all cards"
-      }
-    });
-    setIcon(collapseAllButton, "minimize-2");
-    collapseAllButton.addEventListener("click", (event) => {
-      event.preventDefault();
-      event.stopPropagation();
-      void this.collapseAllCards();
-    });
+    if (this.cardMode === "writing" && this.parsed.structure === "headings") {
+      const expandAllButton = toolbar.createEl("button", {
+        cls: ["visual-card-writer-toolbar-button", "clickable-icon"],
+        attr: {
+          "aria-label": "Expand all cards",
+          title: "Expand all cards"
+        }
+      });
+      setIcon(expandAllButton, "maximize-2");
+      expandAllButton.addEventListener("click", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        void this.expandAllCards();
+      });
+      const collapseAllButton = toolbar.createEl("button", {
+        cls: ["visual-card-writer-toolbar-button", "clickable-icon"],
+        attr: {
+          "aria-label": "Collapse all cards",
+          title: "Gather all text into the top-level cards"
+        }
+      });
+      setIcon(collapseAllButton, "minimize-2");
+      collapseAllButton.addEventListener("click", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        void this.collapseAllCards();
+      });
+    }
     const markdownButton = toolbar.createEl("button", { cls: "clickable-icon", attr: { "aria-label": "Open Markdown editor" } });
     setIcon(markdownButton, "file-text");
     markdownButton.addEventListener("click", () => void this.switchToMarkdown());
+  }
 
+  private renderColumns(visibleCards: CardNode[], viewport: HTMLElement | null, generation: number, previousScrollLeft: number, previousScrollTop: number): void {
     const blockingIssues = this.parsed.issues.filter((issue) => issue.kind !== "level-jump");
     if (blockingIssues.length > 0) {
       const guidancePanel = this.contentEl.createDiv({
@@ -740,36 +940,32 @@ export class VisualCardWriterView extends TextFileView {
     const path = this.selectedPath();
     this.renderBreadcrumb(path);
 
-    const columnsElement = this.contentEl.createDiv({
+    const columnsElement = viewport ?? this.contentEl.createDiv({
       cls: "visual-card-writer-columns",
-      attr: { role: "tree", "aria-label": "Card hierarchy" }
+      attr: { "data-mode": this.cardMode, role: "tree", "aria-label": "Card hierarchy" }
     });
-    const busyStartedAt = window.performance.now();
-    const busy = columnsElement.createDiv({
-      cls: "visual-card-writer-render-busy",
-      attr: { role: "status", "aria-label": "Rendering cards" }
-    });
-    busy.createDiv({ cls: "visual-card-writer-render-spinner" });
-    const scene = columnsElement.createDiv({ cls: "visual-card-writer-scene" });
-    const surface = scene.createDiv({ cls: "visual-card-writer-surface" });
-    this.configureViewport(columnsElement);
-    await this.waitForNextPaint();
-    if (generation !== this.renderGeneration) {
-      component.unload();
-      return;
-    }
-    const visibleCards = getVisibleCards(this.parsed.cards, this.collapsedCardIds);
+    const scene = viewport?.querySelector<HTMLElement>(".visual-card-writer-scene") ?? columnsElement.createDiv({ cls: "visual-card-writer-scene" });
+    const surface = scene.querySelector<HTMLElement>(".visual-card-writer-surface") ?? scene.createDiv({ cls: "visual-card-writer-surface" });
+    if (!viewport) this.configureViewport(columnsElement);
     const columns = groupCardsByDepth(visibleCards);
+    const existing = [...surface.querySelectorAll<HTMLElement>(":scope > .visual-card-writer-column")];
+    for (const column of existing.slice(columns.length)) column.remove();
     const activePathIds = new Set(path.map((card) => card.id));
     for (let depth = 0; depth < columns.length; depth += 1) {
       const ids = columns[depth];
-      const column = surface.createDiv({
+      const column = existing[depth] ?? surface.createDiv({
         cls: "visual-card-writer-column",
         attr: { "data-depth": String(depth), "aria-label": `Level ${depth + 1}` }
       });
       const rememberedColumnWidth = this.columnWidths.get(depth);
       if (rememberedColumnWidth) {
         column.style.setProperty("--vcw-column-width", `${rememberedColumnWidth}px`);
+      }
+      const oldCards = new Map<string, HTMLElement>();
+      for (const child of [...column.children] as HTMLElement[]) {
+        const id = child.dataset.cardId;
+        if (id && child.contains(this.bodies.get(id)?.body ?? null)) oldCards.set(id, child);
+        else child.remove();
       }
       for (let index = 0; index < ids.length; index += 1) {
         const card = this.cardById(ids[index]);
@@ -778,8 +974,18 @@ export class VisualCardWriterView extends TextFileView {
         }
         const emphasis = getCardEmphasis(card, this.selectedCardId, activePathIds);
         const hasChildren = this.canExpandCard(card);
-        const isCollapsed = this.collapsedCardIds.has(card.id);
+        const isCollapsed = hasChildren && this.collapsedCardIds.has(card.id);
         const headingJump = this.hasLineCards() ? null : this.headingJumpForCard(card);
+        const old = oldCards.get(card.id);
+        if (old && old.dataset.emphasis === emphasis && old.hasClass("is-collapsed") === isCollapsed &&
+            old.hasClass("has-heading-jump") === !!headingJump &&
+            old.querySelector<HTMLButtonElement>(".visual-card-writer-add-child-button")?.disabled === !this.canCreateChildCard(card.id)) {
+          old.setAttribute("aria-posinset", String(index + 1));
+          old.setAttribute("aria-setsize", String(ids.length));
+          this.layoutResizeObserver?.observe(old);
+          continue;
+        }
+        old?.remove();
         const cardElement = column.createEl("article", {
           cls: [
             "visual-card-writer-card",
@@ -801,6 +1007,7 @@ export class VisualCardWriterView extends TextFileView {
             "data-emphasis": emphasis
           }
         });
+        if (column.children[index] !== cardElement) column.insertBefore(cardElement, column.children[index]);
         const rememberedHeight = this.cardHeights.get(card.id);
         if (rememberedHeight) {
           cardElement.style.setProperty("--vcw-card-height", `${rememberedHeight}px`);
@@ -872,57 +1079,32 @@ export class VisualCardWriterView extends TextFileView {
         addChildButton.addEventListener("dblclick", (event) => event.stopPropagation());
         addChildButton.addEventListener("keydown", (event) => event.stopPropagation());
         this.createCardResizeHandles(cardElement, card.id, depth);
-        this.layoutResizeObserver.observe(cardElement);
+        this.layoutResizeObserver?.observe(cardElement);
         this.configureCardDrag(cardElement, card);
-        const body = cardElement.createDiv({ cls: ["visual-card-writer-card-body", "markdown-rendered"] });
+        cardElement.appendChild(this.bodies.get(card.id)!.body);
         this.updateBlockButton(cardElement, card);
-        cardElement.addEventListener("click", (event) => {
-          if (this.consumeSuppressedCardClick(event) || this.isInsideActiveEditor(event)) {
-            return;
-          }
-          void this.selectCard(card.id);
-        });
+        cardElement.addEventListener("click", (event) => void this.onCardClick(event, card.id));
         cardElement.addEventListener("dblclick", (event) => {
-          if (this.isInsideActiveEditor(event)) {
+          if (this.isInsideActiveEditor(event) || cardLink(event)) {
             return;
           }
           void this.onCardDoubleClick(card.id);
         });
-        cardElement.addEventListener("keydown", (event) => this.handleCardKeydown(event, card, ids));
-        cardElement.addEventListener("contextmenu", event => {
-          if (this.isInsideActiveEditor(event)) return;
-          event.preventDefault();
-          event.stopPropagation();
-          const menu = new Menu();
-          menu.addItem(item => item.setTitle("Delete card…").setIcon("trash-2").setWarning(true).onClick(() => { void this.deleteSelectedCard(card.id); }));
-          menu.showAtMouseEvent(event);
+        cardElement.addEventListener("keydown", (event) => {
+          const current = this.cardById(card.id);
+          if (current) this.handleCardKeydown(event, current, this.visibleCards().filter(c => c.depth === current.depth).map(c => c.id));
         });
-        try {
-          await MarkdownRenderer.render(this.app, card.markdown, body, this.file?.path ?? "", component);
-        } catch (error) {
-          body.setText(card.markdown);
-          const message = error instanceof Error ? error.message : String(error);
-          console.error(`Visual Card Writer could not render ${card.id}: ${message}`);
-        }
-        if (generation !== this.renderGeneration) {
-          component.unload();
-          return;
-        }
+        cardElement.addEventListener("contextmenu", event => this.showCardMenu(event, this.cardById(card.id) ?? card));
       }
     }
     this.finishRenderingCardLayout(generation);
     this.layoutCards(false);
     columnsElement.scrollLeft = previousScrollLeft;
     columnsElement.scrollTop = previousScrollTop;
-    const remainingBusyMs = minBusyMs - (window.performance.now() - busyStartedAt);
-    if (remainingBusyMs > 0) {
-      await this.wait(remainingBusyMs);
-      if (generation !== this.renderGeneration) {
-        component.unload();
-        return;
-      }
-    }
+    this.rememberScroll(columnsElement);
     columnsElement.addClass("is-laid-out");
+    this.pendingPosition = undefined;
+    this.schedulePositionSave();
   }
 
   private async selectCard(cardId: string): Promise<void> {
@@ -934,6 +1116,7 @@ export class VisualCardWriterView extends TextFileView {
     }
     this.selectedCardId = cardId;
     this.updateSelectionPresentation();
+    this.schedulePositionSave();
     const element = this.cardElement(cardId);
     element?.focus({ preventScroll: true });
     this.animateViewportToCard(cardId);
@@ -951,7 +1134,7 @@ export class VisualCardWriterView extends TextFileView {
   private handleCardKeydown(event: KeyboardEvent, card: CardNode, siblings: string[]): void {
     // Keys typed in the embedded editor bubble up to the card element. They belong to the
     // editor (cursor movement, line breaks), so card navigation and creation must ignore them.
-    if (this.isInsideActiveEditor(event)) {
+    if (this.isInsideActiveEditor(event) || cardLink(event)) {
       return;
     }
     const mod = event.ctrlKey || event.metaKey;
@@ -1177,6 +1360,48 @@ export class VisualCardWriterView extends TextFileView {
     return !this.editor && !this.sessionConflict && !this.deletingCard && this.deletionHistory.canUndo(this.data);
   }
 
+  private showCardMenu(event: MouseEvent, card: CardNode): void {
+    if (this.isInsideActiveEditor(event)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const menu = new Menu();
+    menu.addItem(item => item.setTitle("Edit in the card").setIcon("pencil")
+      .onClick(() => void this.startEditing(card.id)));
+    menu.addItem(item => item.setTitle("Open to the right").setIcon("panel-right")
+      .onClick(() => void this.openMarkdownForCard(card.id, "right")));
+    const section = card.kind === "paragraph" && card.parentId ? this.cardById(card.parentId) : card;
+    if (section?.kind === "heading") {
+      menu.addItem(item => item.setTitle("Copy link to section").setIcon("link")
+        .onClick(() => void this.copySectionLink(section)));
+    }
+    menu.addSeparator();
+    menu.addItem(item => item.setTitle("Focus on branch").setIcon("scan-search")
+      .onClick(() => void this.fitCards(card.id)));
+    if (this.canExpandCard(card)) {
+      const collapsed = this.collapsedCardIds.has(card.id);
+      menu.addItem(item => item.setTitle(collapsed ? "Expand section" : "Collapse section")
+        .setIcon(collapsed ? "chevron-right" : "chevron-down")
+        .onClick(() => void this.toggleCardCollapsed(card.id)));
+    }
+    menu.addSeparator();
+    menu.addItem(item => item.setTitle("Delete card…").setIcon("trash-2").setWarning(true)
+      .onClick(() => void this.deleteSelectedCard(card.id)));
+    menu.showAtMouseEvent(event);
+  }
+
+  private async copySectionLink(section: CardNode): Promise<void> {
+    if (!this.file) return;
+    const heading = this.app.metadataCache.getFileCache(this.file)?.headings
+      ?.find(item => item.position.start.line === section.range.line - 1)?.heading ?? section.title;
+    const link = this.app.fileManager.generateMarkdownLink(this.file, "", "#" + heading);
+    try {
+      await this.contentEl.win.navigator.clipboard.writeText(link);
+      new Notice("Section link copied.");
+    } catch {
+      new Notice("Could not copy the section link.");
+    }
+  }
+
   private showHeadingJumpMenu(event: MouseEvent, card: CardNode, issue: LevelJumpIssue): void {
     const menu = new Menu();
     menu.addItem((item) =>
@@ -1326,19 +1551,17 @@ export class VisualCardWriterView extends TextFileView {
   private async renderCardBody(cardId: string): Promise<boolean> {
     const card = this.cardById(cardId);
     const body = this.cardBodyElement(cardId);
-    if (!card || !body || !this.renderComponent) {
+    if (!card || !body) return false;
+    const generation = this.renderGeneration;
+    const entry = await this.prepareBody(card, this.displayCard(card).markdown);
+    if (generation !== this.renderGeneration || this.editor) {
+      entry.component.unload();
       return false;
     }
-    body.empty();
-    body.removeClass("visual-card-writer-editor-host", "vcw-native-host");
+    this.bodies.get(cardId)?.component.unload();
+    this.bodies.set(cardId, entry);
+    body.replaceWith(entry.body);
     this.cardElement(cardId)?.removeClass("is-editing");
-    try {
-      await MarkdownRenderer.render(this.app, card.markdown, body, this.file?.path ?? "", this.renderComponent);
-    } catch (error) {
-      body.setText(card.markdown);
-      const message = error instanceof Error ? error.message : String(error);
-      console.error(`Visual Card Writer could not render ${card.id}: ${message}`);
-    }
     return true;
   }
 
@@ -1364,41 +1587,31 @@ export class VisualCardWriterView extends TextFileView {
     }
   }
 
-  private waitForNextPaint(): Promise<void> {
-    return new Promise((resolve) => {
-      window.requestAnimationFrame(() => {
-        window.requestAnimationFrame(() => resolve());
-      });
-    });
-  }
-
-  private wait(milliseconds: number): Promise<void> {
-    return new Promise((resolve) => {
-      window.setTimeout(() => resolve(), milliseconds);
-    });
-  }
-
   private async expandAllCards(): Promise<void> {
+    if (this.cardMode === "structure") return;
     if (this.editor) {
       await this.finishEditing(true);
+      if (this.editor) return;
     }
     if (this.collapsedCardIds.size === 0) {
       return;
     }
     this.cancelCardTransition();
     this.collapsedCardIds.clear();
-    await this.renderView(180);
+    await this.renderView(true);
   }
 
   private async collapseAllCards(): Promise<void> {
+    if (this.cardMode === "structure") return;
     if (this.editor) {
       await this.finishEditing(true);
+      if (this.editor) return;
     }
     const selectedRoot = this.rootCardIdForSelection();
     const transition = this.captureCardTransition(this.selectedCardId ?? selectedRoot ?? "");
     this.collapsedCardIds = new Set([...getBranchCardIds(this.parsed.cards), ...getExpandableHeadingIds(this.data)]);
     this.selectedCardId = selectedRoot ?? this.parsed.roots[0] ?? null;
-    await this.renderView();
+    await this.renderView(true);
     this.animateCardTransition(transition);
   }
 
@@ -1835,7 +2048,7 @@ export class VisualCardWriterView extends TextFileView {
       if (moved?.kind === "paragraph" && moved.parentId) this.collapsedCardIds.delete(moved.parentId);
       this.parsed = this.parseDocument(this.data);
       if (!this.cardById(result.movedCardId)) this.selectedCardId = moved?.parentId ?? this.parsed.roots[0] ?? null;
-      this.expandableHeadingIds = getExpandableHeadingIds(this.data);
+      if (this.cardMode === "writing") this.expandableHeadingIds = getExpandableHeadingIds(this.data);
       this.session?.commit(this.data, this, "local");
       await this.save();
       await this.renderView();
@@ -1969,7 +2182,6 @@ export class VisualCardWriterView extends TextFileView {
         "aria-label": "Resize column width",
         "aria-valuemin": "160",
         "aria-valuemax": "1100",
-        "aria-valuenow": String(Math.round(card.offsetWidth)),
         title: "Drag to resize every card in this column - Double-click to reset"
       }
     });
@@ -1982,7 +2194,6 @@ export class VisualCardWriterView extends TextFileView {
         "aria-label": "Resize this card height",
         "aria-valuemin": "72",
         "aria-valuemax": "4000",
-        "aria-valuenow": String(Math.round(card.offsetHeight)),
         title: "Drag to resize only this card - Double-click to reset"
       }
     });
@@ -2287,6 +2498,22 @@ export class VisualCardWriterView extends TextFileView {
 
   private configureViewport(viewport: HTMLElement): void {
     let pointerId: number | null = null;
+    let rightPan = false;
+    let spacePan = false;
+    viewport.addEventListener("scroll", () => {
+      this.rememberScroll(viewport);
+      this.schedulePositionSave();
+    }, { passive: true });
+    viewport.addEventListener("dblclick", event => {
+      if (spacePan || (event.target as Element).closest(".visual-card-writer-card")) return;
+      event.preventDefault();
+      void this.fitCards();
+    });
+    viewport.addEventListener("click", event => {
+      if (!spacePan) return;
+      event.preventDefault();
+      event.stopPropagation();
+    }, true);
     let startX = 0;
     let startY = 0;
     let startScrollLeft = 0;
@@ -2325,9 +2552,13 @@ export class VisualCardWriterView extends TextFileView {
 
     viewport.addEventListener("pointerdown", (event) => {
       this.cancelViewportScrollAnimation();
-      if (event.button !== 1) {
+      if (pointerId != null) return;
+      rightPan = event.button === 2 && !(event.target as Element).closest(".visual-card-writer-card");
+      spacePan = this.spaceHeld && event.button === 0 && !this.editor;
+      if (event.button !== 1 && !rightPan && !spacePan) {
         return;
       }
+      if (spacePan) event.stopPropagation();
       event.preventDefault();
       pointerId = event.pointerId;
       startX = event.clientX;
@@ -2342,7 +2573,7 @@ export class VisualCardWriterView extends TextFileView {
       } catch {
         // Synthetic pointer events do not always own a capturable pointer.
       }
-    });
+    }, true);
     viewport.addEventListener("pointermove", (event) => {
       if (pointerId !== event.pointerId) {
         return;
@@ -2355,16 +2586,28 @@ export class VisualCardWriterView extends TextFileView {
       }
     });
     viewport.addEventListener("pointerup", finishPan);
-    viewport.addEventListener("pointercancel", finishPan);
+    viewport.addEventListener("pointercancel", (event) => {
+      if (event.pointerId === pointerId) rightPan = spacePan = false;
+      finishPan(event);
+    });
     viewport.addEventListener("lostpointercapture", (event) => {
       if (pointerId === event.pointerId) {
         cancelPendingPan();
         pointerId = null;
+        rightPan = false;
         viewport.removeClass("is-panning");
       }
     });
+    // The context menu can fire on press or on release, even over a card after a pan.
+    viewport.addEventListener("contextmenu", (event) => {
+      if (rightPan && event.button === 2) {
+        rightPan = false;
+        event.preventDefault();
+        event.stopPropagation();
+      }
+    }, true);
     viewport.addEventListener("auxclick", (event) => {
-      if (event.button === 1) {
+      if (event.button === 1 || (rightPan && event.button === 2)) {
         event.preventDefault();
       }
     });
@@ -2433,6 +2676,121 @@ export class VisualCardWriterView extends TextFileView {
       }
     });
   }
+  openSearch(): void {
+    if (this.editor) return;
+    if (!this.searchBar) {
+      const bar = this.contentEl.createDiv({ cls: "vcw-search", attr: { role: "search" } });
+      this.searchBar = bar;
+      const input = bar.createEl("input", { type: "search", placeholder: "Find in cards", attr: { "aria-label": "Find in cards" } });
+      bar.createSpan({ cls: "vcw-search-count", attr: { "aria-live": "polite" } });
+      this.toolButton(bar, "Previous match", "chevron-up", () => void this.searchCards(-1));
+      this.toolButton(bar, "Next match", "chevron-down", () => void this.searchCards(1));
+      this.toolButton(bar, "Close search", "x", () => this.closeSearch());
+      input.addEventListener("input", () => {
+        this.searchIndex = -1;
+        if (this.searchTimer != null) window.clearTimeout(this.searchTimer);
+        this.searchTimer = window.setTimeout(() => void this.searchCards(0), 160);
+      });
+      input.addEventListener("keydown", event => {
+        if (event.isComposing) return;
+        if (event.key === "Escape" || event.key === "Enter") {
+          event.preventDefault();
+          event.stopPropagation();
+          if (event.key === "Escape") this.closeSearch();
+          else void this.searchCards(event.shiftKey ? -1 : 1);
+        }
+      });
+    }
+    const input = this.searchBar.querySelector("input");
+    input?.focus();
+    input?.select();
+  }
+
+  private closeSearch(focus = true): void {
+    if (this.searchTimer != null) window.clearTimeout(this.searchTimer);
+    this.searchBar?.remove();
+    this.searchBar = undefined;
+    this.searchIndex = -1;
+    if (focus && this.selectedCardId) this.cardElement(this.selectedCardId)?.focus({ preventScroll: true });
+  }
+
+  private async searchCards(step: number): Promise<void> {
+    if (this.searchTimer != null) window.clearTimeout(this.searchTimer);
+    const input = this.searchBar?.querySelector("input");
+    const count = this.searchBar?.querySelector<HTMLElement>(".vcw-search-count");
+    if (!input || !count || this.editor) return;
+    const query = input.value.trim();
+    const cards = this.cardMode === "writing" ? parseTextBlockDocument(this.data).cards : this.parsed.cards;
+    const matches = matchingCards(cards, query);
+    if (!matches.length) {
+      count.setText(query ? "0 / 0" : "");
+      this.searchIndex = -1;
+      return;
+    }
+    this.searchIndex = this.searchIndex < 0 ? (step < 0 ? matches.length - 1 : 0)
+      : (this.searchIndex + step + matches.length) % matches.length;
+    count.setText(`${this.searchIndex + 1} / ${matches.length}`);
+    const match = matches[this.searchIndex];
+    if (this.cardMode === "writing" && openPath(cards, match.id, this.collapsedCardIds)) await this.renderView(true);
+    if (!this.searchBar || this.editor || input.value.trim() !== query || !this.cardElement(match.id)) return;
+    if (this.zoomLevel < 0.5) {
+      const viewport = this.contentEl.querySelector<HTMLElement>(".visual-card-writer-columns");
+      if (viewport) this.setZoomAtViewportPoint(1, viewport, 0, 0);
+    }
+    await this.selectCard(match.id);
+    input.focus({ preventScroll: true });
+  }
+
+  private toolButton(parent: HTMLElement, label: string, icon: string, action: () => void): void {
+    const button = parent.createEl("button", {
+      cls: ["visual-card-writer-toolbar-button", "clickable-icon"],
+      attr: { "aria-label": label, title: label }
+    });
+    setIcon(button, icon);
+    button.addEventListener("click", action);
+  }
+
+  async fitCards(root: string | null = null): Promise<void> {
+    if (this.editor) {
+      await this.finishEditing(true);
+      if (this.editor) return;
+    }
+    this.cancelCardTransition();
+    this.cancelViewportScrollAnimation();
+    if (root) {
+      if (!this.cardById(root)) return;
+      this.selectedCardId = root;
+      const branch = branchIds(this.parsed.cards, root);
+      let changed = false;
+      if (this.cardMode === "writing") {
+        for (const id of branch) {
+          if (this.collapsedCardIds.delete(id)) changed = true;
+        }
+      }
+      if (changed) await this.renderView(true);
+      else this.updateSelectionPresentation();
+    }
+    const viewport = this.contentEl.querySelector<HTMLElement>(".visual-card-writer-columns");
+    const surface = viewport?.querySelector<HTMLElement>(".visual-card-writer-surface");
+    if (!viewport || !surface) return;
+    const branch = root ? branchIds(this.parsed.cards, root) : null;
+    const cards = [...surface.querySelectorAll<HTMLElement>(".visual-card-writer-card")]
+      .filter(el => !branch || branch.has(el.dataset.cardId ?? ""));
+    const fit = fitBounds(viewport.clientWidth, viewport.clientHeight, cards.map(el => el.getBoundingClientRect()), this.zoomLevel);
+    if (!fit) return;
+    const origin = surface.getBoundingClientRect();
+    const x = (fit.centerX - origin.left) / this.zoomLevel;
+    const y = (fit.centerY - origin.top) / this.zoomLevel;
+    this.zoomLevel = fit.zoom;
+    this.applyZoomGeometry(viewport);
+    const bounds = viewport.getBoundingClientRect();
+    const start = surface.getBoundingClientRect();
+    viewport.scrollLeft += start.left - bounds.left + x * fit.zoom - viewport.clientWidth / 2;
+    viewport.scrollTop += start.top - bounds.top + y * fit.zoom - viewport.clientHeight / 2;
+    this.schedulePositionSave();
+    this.contentEl.focus({ preventScroll: true });
+  }
+
   private setZoomAtViewportPoint(
     nextZoom: number,
     viewport: HTMLElement,
@@ -2446,27 +2804,31 @@ export class VisualCardWriterView extends TextFileView {
     const paddingLeft = Number.parseFloat(style.paddingLeft) || 0;
     const paddingTop = Number.parseFloat(style.paddingTop) || 0;
     const previousZoom = this.zoomLevel;
+    const surface = viewport.querySelector<HTMLElement>(".visual-card-writer-surface");
+    const insetX = surface?.offsetLeft ?? 0;
+    const insetY = surface?.offsetTop ?? 0;
     const nextScrollLeft = anchoredScrollOffset(
       viewport.scrollLeft,
       pointerX,
-      paddingLeft,
+      paddingLeft + insetX,
       previousZoom,
       nextZoom
     );
     const nextScrollTop = anchoredScrollOffset(
       viewport.scrollTop,
       pointerY,
-      paddingTop,
+      paddingTop + insetY,
       previousZoom,
       nextZoom
     );
     this.zoomLevel = nextZoom;
     this.applyZoomGeometry(viewport);
-    viewport.scrollLeft = nextScrollLeft;
-    viewport.scrollTop = nextScrollTop;
+    this.schedulePositionSave();
+    viewport.scrollLeft = nextScrollLeft + (surface?.offsetLeft ?? 0) - insetX;
+    viewport.scrollTop = nextScrollTop + (surface?.offsetTop ?? 0) - insetY;
   }
 
-  private applyZoomGeometry(viewport: HTMLElement): void {
+  private applyZoomGeometry(viewport: HTMLElement, size?: { width: number; height: number; viewWidth: number; viewHeight: number }): void {
     const scene = viewport.querySelector<HTMLElement>(".visual-card-writer-scene");
     const surface = viewport.querySelector<HTMLElement>(".visual-card-writer-surface");
     if (!scene || !surface) {
@@ -2474,222 +2836,62 @@ export class VisualCardWriterView extends TextFileView {
     }
     const worldWidth = Number.parseFloat(scene.dataset.worldWidth ?? "0");
     const worldHeight = Number.parseFloat(scene.dataset.worldHeight ?? "0");
+    const viewWidth = (size?.viewWidth ?? viewport.clientWidth) - 36;
+    const viewHeight = (size?.viewHeight ?? viewport.clientHeight) - 36;
+    const insetX = Math.max(0, (viewWidth - (size?.width ?? surface.offsetWidth) * this.zoomLevel) / 2);
+    const insetY = Math.max(0, (viewHeight - (size?.height ?? surface.offsetHeight) * this.zoomLevel) / 2);
+    surface.style.setProperty("--vcw-inset-x", `${insetX}px`);
+    surface.style.setProperty("--vcw-inset-y", `${insetY}px`);
     surface.style.setProperty("--vcw-zoom", String(this.zoomLevel));
-    scene.style.setProperty("--vcw-scene-width", `${Math.ceil(worldWidth * this.zoomLevel)}px`);
-    scene.style.setProperty("--vcw-scene-height", `${Math.ceil(worldHeight * this.zoomLevel)}px`);
+    scene.style.setProperty("--vcw-scene-width", `${Math.ceil(insetX ? viewWidth : worldWidth * this.zoomLevel)}px`);
+    scene.style.setProperty("--vcw-scene-height", `${Math.ceil(insetY ? viewHeight : worldHeight * this.zoomLevel)}px`);
     const zoomButton = this.contentEl.querySelector<HTMLElement>(".visual-card-writer-zoom-indicator");
-    zoomButton?.setText(`${Math.round(this.zoomLevel * 100)}%`);
+    zoomButton?.setText(this.zoomLevel < 0.01 ? "<1%" : `${Math.round(this.zoomLevel * 100)}%`);
   }
 
   private captureCardTransition(triggerId: string): CardTransitionSnapshot | null {
     this.cancelCardTransition();
     const viewport = this.contentEl.querySelector<HTMLElement>(".visual-card-writer-columns");
-    const trigger = this.cardElement(triggerId);
-    if (!viewport || !trigger) {
-      return null;
+    if (!viewport) return null;
+    const rects = new Map<string, DOMRect>();
+    for (const el of viewport.querySelectorAll<HTMLElement>(".visual-card-writer-card")) {
+      if (el.dataset.cardId) rects.set(el.dataset.cardId, el.getBoundingClientRect());
     }
-
-    const items: CardTransitionItem[] = [];
-    for (const element of viewport.querySelectorAll<HTMLElement>(".visual-card-writer-card")) {
-      const id = element.dataset.cardId;
-      if (!id) {
-        continue;
-      }
-      const rect = element.getBoundingClientRect();
-      const opacity = Number.parseFloat(window.getComputedStyle(element).opacity) || 1;
-      const ghost = element.cloneNode(true) as HTMLElement;
-      ghost.addClass("visual-card-writer-transition-ghost");
-      ghost.setAttribute("aria-hidden", "true");
-      ghost.removeAttribute("tabindex");
-      for (const interactive of ghost.querySelectorAll<HTMLElement>("button, a, input, textarea, [tabindex]")) {
-        interactive.setAttribute("tabindex", "-1");
-      }
-      ghost.style.setProperty("--vcw-ghost-top", `${rect.top}px`);
-      ghost.style.setProperty("--vcw-ghost-left", `${rect.left}px`);
-      ghost.style.setProperty("--vcw-ghost-width", `${rect.width}px`);
-      ghost.style.setProperty("--vcw-ghost-height", `${rect.height}px`);
-      ghost.style.setProperty("--vcw-ghost-opacity", String(opacity));
-      if (!this.cardTransitionOverlay) {
-        const viewportRect = viewport.getBoundingClientRect();
-        this.cardTransitionOverlay = document.body.createDiv({ cls: "visual-card-writer-transition-overlay" });
-        this.cardTransitionOverlay.style.setProperty("--vcw-overlay-top", `${viewportRect.top}px`);
-        this.cardTransitionOverlay.style.setProperty("--vcw-overlay-left", `${viewportRect.left}px`);
-        this.cardTransitionOverlay.style.setProperty("--vcw-overlay-width", `${viewportRect.width}px`);
-        this.cardTransitionOverlay.style.setProperty("--vcw-overlay-height", `${viewportRect.height}px`);
-      }
-      const viewportRect = viewport.getBoundingClientRect();
-      ghost.style.setProperty("--vcw-ghost-top", `${rect.top - viewportRect.top}px`);
-      ghost.style.setProperty("--vcw-ghost-left", `${rect.left - viewportRect.left}px`);
-      this.cardTransitionOverlay.appendChild(ghost);
-      this.cardTransitionGhosts.push(ghost);
-      items.push({ id, rect, opacity, ghost });
-    }
-    this.containerEl.addClass("is-layout-transitioning");
-    return {
-      token: this.cardTransitionToken,
-      triggerId,
-      triggerRect: trigger.getBoundingClientRect(),
-      scrollLeft: viewport.scrollLeft,
-      scrollTop: viewport.scrollTop,
-      items
-    };
+    return { token: this.cardTransitionToken, triggerId, rects };
   }
 
   private animateCardTransition(snapshot: CardTransitionSnapshot | null): void {
-    if (!snapshot || snapshot.token !== this.cardTransitionToken) {
-      return;
-    }
+    if (!snapshot || snapshot.token !== this.cardTransitionToken) return;
     const viewport = this.contentEl.querySelector<HTMLElement>(".visual-card-writer-columns");
+    if (!viewport) return;
     const trigger = this.cardElement(snapshot.triggerId);
-    if (!viewport || !trigger || window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
-      this.finishCardTransition(snapshot.token);
-      return;
+    const origin = snapshot.rects.get(snapshot.triggerId);
+    if (trigger && origin) {
+      const rect = trigger.getBoundingClientRect();
+      viewport.scrollLeft += rect.left - origin.left;
+      viewport.scrollTop += rect.top - origin.top;
     }
-
-    viewport.scrollLeft = snapshot.scrollLeft;
-    viewport.scrollTop = snapshot.scrollTop;
-    const triggerRect = trigger.getBoundingClientRect();
-    viewport.scrollLeft += triggerRect.left - snapshot.triggerRect.left;
-    viewport.scrollTop += triggerRect.top - snapshot.triggerRect.top;
-
-    const previousIds = new Set(snapshot.items.map((item) => item.id));
-    const destinationRects = new Map<string, DOMRect>();
-    let maximumTravel = 0;
-    for (const item of snapshot.items) {
-      const destination = this.cardElement(item.id);
-      if (!destination) {
-        continue;
-      }
-      const rect = destination.getBoundingClientRect();
-      destinationRects.set(item.id, rect);
-      maximumTravel = Math.max(maximumTravel, Math.hypot(rect.left - item.rect.left, rect.top - item.rect.top));
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    const bounds = viewport.getBoundingClientRect();
+    for (const el of viewport.querySelectorAll<HTMLElement>(".visual-card-writer-card")) {
+      const before = snapshot.rects.get(el.dataset.cardId ?? "");
+      if (!before) continue;
+      const after = el.getBoundingClientRect();
+      if (after.bottom < bounds.top || after.top > bounds.bottom || after.right < bounds.left || after.left > bounds.right) continue;
+      const x = (before.left - after.left) / this.zoomLevel;
+      const y = (before.top - after.top) / this.zoomLevel;
+      if (Math.abs(x) < 1 && Math.abs(y) < 1) continue;
+      this.cardTransitionAnimations.push(el.animate(
+        [{ transform: `translate(${x}px, ${y}px)` }, { transform: "translate(0, 0)" }],
+        { duration: 150, easing: "ease-out" }
+      ));
     }
-    const duration = Math.round(Math.min(430, 240 + maximumTravel * 0.18));
-    const timing: KeyframeAnimationOptions = {
-      duration,
-      easing: "cubic-bezier(0.22, 1, 0.36, 1)",
-      fill: "both"
-    };
-
-    for (const item of snapshot.items) {
-      if (item.id === snapshot.triggerId) {
-        item.ghost.remove();
-        continue;
-      }
-      const destination = this.cardElement(item.id);
-      const destinationRect = destinationRects.get(item.id);
-      if (destination && destinationRect) {
-        destination.addClass("is-transition-destination-hidden");
-        this.cardTransitionHiddenElements.push(destination);
-        const translateX = destinationRect.left - item.rect.left;
-        const translateY = destinationRect.top - item.rect.top;
-        const scaleX = item.rect.width > 0 ? destinationRect.width / item.rect.width : 1;
-        const scaleY = item.rect.height > 0 ? destinationRect.height / item.rect.height : 1;
-        this.cardTransitionAnimations.push(
-          item.ghost.animate(
-            [
-              { transform: "translate(0, 0) scale(1, 1)", opacity: item.opacity },
-              {
-                transform: `translate(${translateX}px, ${translateY}px) scale(${scaleX}, ${scaleY})`,
-                opacity: item.opacity
-              }
-            ],
-            timing
-          )
-        );
-      } else {
-        this.cardTransitionAnimations.push(
-          item.ghost.animate(
-            [
-              { transform: "translate(0, 0) scale(1)", opacity: item.opacity },
-              { transform: "translate(-20px, 0) scale(0.98)", opacity: 0 }
-            ],
-            { ...timing, duration: Math.min(duration, 300) }
-          )
-        );
-      }
-    }
-
-    for (const destination of viewport.querySelectorAll<HTMLElement>(".visual-card-writer-card")) {
-      const id = destination.dataset.cardId;
-      if (!id || previousIds.has(id)) {
-        continue;
-      }
-      const targetOpacity = Number.parseFloat(window.getComputedStyle(destination).opacity) || 1;
-      this.cardTransitionAnimations.push(
-        destination.animate(
-          [
-            { transform: "translate(-18px, 0) scale(0.985)", opacity: 0 },
-            { transform: "translate(0, 0) scale(1)", opacity: targetOpacity }
-          ],
-          { ...timing, delay: 35 }
-        )
-      );
-    }
-
-    if (this.cardTransitionAnimations.length === 0) {
-      this.finishCardTransition(snapshot.token);
-      return;
-    }
-    let remainingAnimations = this.cardTransitionAnimations.length;
-    const animationEnded = (): void => {
-      remainingAnimations -= 1;
-      if (remainingAnimations === 0) {
-        this.finishCardTransition(snapshot.token);
-      }
-    };
-    for (const animation of this.cardTransitionAnimations) {
-      animation.addEventListener("finish", animationEnded, { once: true });
-      animation.addEventListener("cancel", animationEnded, { once: true });
-    }
-    this.cardTransitionCleanupTimer = window.setTimeout(() => {
-      this.finishCardTransition(snapshot.token);
-    }, duration + 250);
-  }
-
-  private finishCardTransition(token: number): void {
-    if (token !== this.cardTransitionToken) {
-      return;
-    }
-    const animations = this.cardTransitionAnimations;
-    this.cardTransitionAnimations = [];
-    for (const animation of animations) {
-      animation.cancel();
-    }
-    for (const element of this.cardTransitionHiddenElements) {
-      element.removeClass("is-transition-destination-hidden");
-    }
-    for (const ghost of this.cardTransitionGhosts) {
-      ghost.remove();
-    }
-    if (this.cardTransitionCleanupTimer != null) {
-      window.clearTimeout(this.cardTransitionCleanupTimer);
-      this.cardTransitionCleanupTimer = null;
-    }
-    this.cardTransitionGhosts = [];
-    this.cardTransitionHiddenElements = [];
-    this.containerEl.removeClass("is-layout-transitioning");
   }
 
   private cancelCardTransition(): void {
     this.cardTransitionToken += 1;
-    if (this.cardTransitionCleanupTimer != null) {
-      window.clearTimeout(this.cardTransitionCleanupTimer);
-      this.cardTransitionCleanupTimer = null;
-    }
-    for (const animation of this.cardTransitionAnimations) {
-      animation.cancel();
-    }
-    for (const element of this.cardTransitionHiddenElements) {
-      element.removeClass("is-transition-destination-hidden");
-    }
-    for (const ghost of this.cardTransitionGhosts) {
-      ghost.remove();
-    }
+    for (const animation of this.cardTransitionAnimations) animation.cancel();
     this.cardTransitionAnimations = [];
-    this.cardTransitionGhosts = [];
-    this.cardTransitionHiddenElements = [];
-    this.containerEl.removeClass("is-layout-transitioning");
   }
 
   private scheduleCardLayout(): void {
@@ -2707,7 +2909,7 @@ export class VisualCardWriterView extends TextFileView {
     if (!columnsElement) {
       return;
     }
-    const visibleCards = getVisibleCards(this.parsed.cards, this.collapsedCardIds);
+    const visibleCards = this.visibleCards();
     const cardElements = new Map<string, HTMLElement>();
     for (const card of visibleCards) {
       const element = this.cardElement(card.id);
@@ -2722,6 +2924,8 @@ export class VisualCardWriterView extends TextFileView {
         { width: element.offsetWidth, height: element.offsetHeight }
       ])
     );
+    const viewWidth = columnsElement.clientWidth;
+    const viewHeight = columnsElement.clientHeight;
     const layout = computeBranchAxisLayout(
       visibleCards,
       this.parsed.roots,
@@ -2733,6 +2937,9 @@ export class VisualCardWriterView extends TextFileView {
       const element = cardElements.get(card.id);
       const offset = layout.tops.get(card.id);
       if (element && offset != null) {
+        const dimensions = cardDimensions.get(card.id)!;
+        element.querySelector(".visual-card-writer-resize-handle.is-horizontal")?.setAttribute("aria-valuenow", String(dimensions.width));
+        element.querySelector(".visual-card-writer-resize-handle.is-vertical")?.setAttribute("aria-valuenow", String(dimensions.height));
         element.style.setProperty(
           this.layoutOrientation === "horizontal" ? "--vcw-card-top" : "--vcw-card-left",
           `${Math.round(offset)}px`
@@ -2749,38 +2956,36 @@ export class VisualCardWriterView extends TextFileView {
       let sceneWidth: number;
       let sceneHeight: number;
       if (this.layoutOrientation === "horizontal") {
+        const columnGap = Number.parseFloat(surfaceStyle.columnGap) || 0;
+        surfaceWidth = Math.max(0, columnElements.length - 1) * columnGap;
         for (const column of columnElements) {
           const cards = [...column.querySelectorAll<HTMLElement>(".visual-card-writer-card")];
-          const width = cards.reduce((maximum, card) => Math.max(maximum, card.offsetWidth), 0);
+          const width = cards.reduce((maximum, card) => Math.max(maximum, cardDimensions.get(card.dataset.cardId!)?.width ?? 0), 0);
+          surfaceWidth += width;
           column.style.setProperty("--vcw-layout-column-width", `${Math.ceil(width)}px`);
           column.style.setProperty("--vcw-column-height", `${Math.ceil(layout.totalHeight)}px`);
         }
-        const columnGap = Number.parseFloat(surfaceStyle.columnGap) || 0;
-        surfaceWidth =
-          columnElements.reduce((total, column) => total + column.offsetWidth, 0) +
-          Math.max(0, columnElements.length - 1) * columnGap;
         surfaceHeight = layout.totalHeight;
         const trailingWorkspaceWidth = Math.max(
           240,
-          Math.min(480, (columnsElement.clientWidth / this.zoomLevel) * 0.4)
+          Math.min(480, (viewWidth / this.zoomLevel) * 0.4)
         );
         sceneWidth = surfaceWidth + trailingWorkspaceWidth;
         sceneHeight = surfaceHeight;
       } else {
+        const rowGap = Number.parseFloat(surfaceStyle.rowGap) || 0;
+        surfaceHeight = Math.max(0, columnElements.length - 1) * rowGap;
         for (const row of columnElements) {
           const cards = [...row.querySelectorAll<HTMLElement>(".visual-card-writer-card")];
-          const height = cards.reduce((maximum, card) => Math.max(maximum, card.offsetHeight), 0);
+          const height = cards.reduce((maximum, card) => Math.max(maximum, cardDimensions.get(card.dataset.cardId!)?.height ?? 0), 0);
+          surfaceHeight += height;
           row.style.setProperty("--vcw-row-width", `${Math.ceil(layout.totalHeight)}px`);
           row.style.setProperty("--vcw-row-height", `${Math.ceil(height)}px`);
         }
-        const rowGap = Number.parseFloat(surfaceStyle.rowGap) || 0;
         surfaceWidth = layout.totalHeight;
-        surfaceHeight =
-          columnElements.reduce((total, row) => total + row.offsetHeight, 0) +
-          Math.max(0, columnElements.length - 1) * rowGap;
         const trailingWorkspaceHeight = Math.max(
           240,
-          Math.min(480, (columnsElement.clientHeight / this.zoomLevel) * 0.4)
+          Math.min(480, (viewHeight / this.zoomLevel) * 0.4)
         );
         sceneWidth = surfaceWidth;
         sceneHeight = surfaceHeight + trailingWorkspaceHeight;
@@ -2790,7 +2995,7 @@ export class VisualCardWriterView extends TextFileView {
       this.renderChildConnectors(surface, visibleCards, surfaceWidth, surfaceHeight);
       scene.dataset.worldWidth = String(sceneWidth);
       scene.dataset.worldHeight = String(sceneHeight);
-      this.applyZoomGeometry(columnsElement);
+      this.applyZoomGeometry(columnsElement, { width: surfaceWidth, height: surfaceHeight, viewWidth, viewHeight });
     }
     if (reveal) {
       columnsElement.addClass("is-laid-out");
@@ -2824,6 +3029,46 @@ export class VisualCardWriterView extends TextFileView {
       event.stopPropagation();
       void this.toggleLayoutOrientation();
     });
+  }
+
+  private createModeToggle(parent: HTMLElement): void {
+    const group = parent.createDiv({
+      cls: "visual-card-writer-modes", attr: { role: "group", "aria-label": "Card view mode" }
+    });
+    for (const [mode, label, icon, title] of [
+      ["structure", "Structure", "list-tree", "Show every heading with its own text. Select a card to follow its branch."],
+      ["writing", "Writing", "pen-line", "Keep all text in view, even when you collapse a card."]
+    ] as const) {
+      const button = group.createEl("button", {
+        attr: { "aria-label": label, "aria-pressed": String(this.cardMode === mode), title }
+      });
+      setIcon(button.createSpan(), icon);
+      button.createSpan({ cls: "vcw-mode-label", text: label });
+      button.addEventListener("click", () => { void this.setCardMode(mode); });
+    }
+  }
+
+  private async setCardMode(mode: CardMode): Promise<void> {
+    if (this.cardMode === mode) return;
+    if (this.editor) {
+      await this.finishEditing(true);
+      if (this.editor) return;
+    }
+    this.cancelCardTransition();
+    if (this.blockButtonTimer != null) window.clearTimeout(this.blockButtonTimer);
+    this.blockButtonTimer = null;
+    this.expandableHeadingIds = null;
+    const selected = this.selectedCardId ? this.cardById(this.selectedCardId) : null;
+    if (mode === "structure" && selected?.kind === "paragraph") {
+      this.selectedCardId = selected.parentId;
+    } else if (mode === "writing") {
+      // Reveal just the route to a heading selected while the whole tree was visible.
+      for (const ancestor of this.selectedPath().slice(0, -1)) this.collapsedCardIds.delete(ancestor.id);
+    }
+    this.cardMode = mode;
+    this.refreshFocusDimming();
+    await Promise.all([this.renderView(), this.modePreference.remember(mode)]);
+    if (this.selectedCardId) this.animateViewportToCard(this.selectedCardId);
   }
 
   private createFocusDimmingToggle(parent: HTMLElement): void {
@@ -2966,11 +3211,13 @@ export class VisualCardWriterView extends TextFileView {
 
     const previous = this.editingCard();
     const next = this.parseDocument(snapshot.text);
-    const nextCard = previous ? reconcileCard(previous, next) : null;
-    if (!nextCard) {
+    const node = previous ? reconcileCard(previous, next) : null;
+    if (!node) {
       this.markSessionConflict(snapshot);
       return;
     }
+    const folded = this.collapsedCardIds.has(this.editingCardId);
+    const nextCard = cardForEditing(cardForDisplay(snapshot.text, next, node, this.cardMode, folded), snapshot.text);
 
     const localFragment = this.editor.state.doc.toString();
     if (nextCard.markdown === this.editingBaseMarkdown) {
@@ -3017,8 +3264,10 @@ export class VisualCardWriterView extends TextFileView {
     const parsed = this.parseDocument(source);
     this.data = source;
     this.parsed = parsed;
-    if (this.expandableHeadingIds == null) this.expandableHeadingIds = getExpandableHeadingIds(source);
-    else this.scheduleBlockButtonUpdate();
+    if (this.cardMode !== "structure") {
+      if (this.expandableHeadingIds == null) this.expandableHeadingIds = getExpandableHeadingIds(source);
+      else this.scheduleBlockButtonUpdate();
+    }
     let initializingCollapseState = false;
     if (!this.collapseStateInitialized && !hasBlockingIssues(this.parsed) && this.parsed.cards.length > 0) {
       this.collapsedCardIds = new Set([...getBranchCardIds(this.parsed.cards), ...getExpandableHeadingIds(this.data)]);
@@ -3051,7 +3300,7 @@ export class VisualCardWriterView extends TextFileView {
     void this.renderView();
   }
 
-  private async toggleCardCollapsed(cardId: string): Promise<void> {
+  private async toggleCardCollapsed(cardId: string, recursive = false): Promise<void> {
     await this.finishEditing(true);
     if (this.sessionConflict) return;
     const card = this.cardById(cardId);
@@ -3061,6 +3310,16 @@ export class VisualCardWriterView extends TextFileView {
     const transition = this.captureCardTransition(cardId);
     this.cardHeights.delete(cardId);
     try {
+      if (recursive) {
+        const branch = branchIds(this.parsed.cards, cardId);
+        const expanding = this.collapsedCardIds.has(cardId);
+        for (const node of this.parsed.cards) {
+          if (node.id === cardId || !branch.has(node.id) || !this.canExpandCard(node)) continue;
+          if (expanding) this.collapsedCardIds.delete(node.id);
+          else this.collapsedCardIds.add(node.id);
+          this.cardHeights.delete(node.id);
+        }
+      }
       if (this.collapsedCardIds.has(cardId)) {
         this.collapsedCardIds.delete(cardId);
       } else {
@@ -3072,7 +3331,7 @@ export class VisualCardWriterView extends TextFileView {
           this.selectedCardId = cardId;
         }
       }
-      await this.renderView();
+      await this.renderView(true);
       this.animateCardTransition(transition);
       const element = this.cardElement(this.selectedCardId ?? cardId);
       element?.focus({ preventScroll: true });

@@ -2,12 +2,16 @@ import { Notice, Plugin, TFile, normalizePath } from "obsidian";
 import { DocumentSessionRegistry } from "./session";
 import { CARD_VIEW_TYPE, VisualCardWriterView } from "./view";
 import { VisualCardWriterSettingTab } from "./settings";
+import { initialCardMode } from "./text-blocks";
+import type { CardMode } from "./text-blocks";
 import type { CardDoubleClickAction, MarkdownOpenLocation } from "./settings";
 
 export default class VisualCardWriterPlugin extends Plugin {
   private readonly sessions = new DocumentSessionRegistry();
   private settingsData: Record<string, unknown> = {};
-  private focusDimmingEnabled = true;
+  private focusKey(mode: CardMode): string {
+    return mode === "structure" ? "structureFocusDimmingEnabled" : "focusDimmingEnabled";
+  }
 
   get cardDoubleClickAction(): CardDoubleClickAction {
     return this.settingsData.cardDoubleClickAction === "obsidian" ? "obsidian" : "embedded";
@@ -26,6 +30,15 @@ export default class VisualCardWriterPlugin extends Plugin {
     return this.settingsData.markdownOpenLocation === "right" ? "right" : "tab";
   }
 
+  get internalLinkLocation(): MarkdownOpenLocation {
+    return this.settingsData.internalLinkLocation === "right" ? "right" : "tab";
+  }
+
+  async setInternalLinkLocation(location: MarkdownOpenLocation): Promise<void> {
+    this.settingsData.internalLinkLocation = location;
+    await this.saveData(this.settingsData);
+  }
+
   async setCardDoubleClickAction(action: CardDoubleClickAction): Promise<void> {
     this.settingsData.cardDoubleClickAction = action;
     await this.saveData(this.settingsData);
@@ -41,19 +54,28 @@ export default class VisualCardWriterPlugin extends Plugin {
     if (savedData && typeof savedData === "object" && !Array.isArray(savedData)) {
       this.settingsData = { ...(savedData as Record<string, unknown>) };
     }
+    this.settingsData.cardMode = initialCardMode(this.settingsData.cardMode, savedData != null);
     if ("extremeMode" in this.settingsData) {
       delete this.settingsData.extremeMode;
       await this.saveData(this.settingsData);
     }
-    this.focusDimmingEnabled = this.settingsData.focusDimmingEnabled !== false;
     this.addSettingTab(new VisualCardWriterSettingTab(this));
 
     this.registerView(
       CARD_VIEW_TYPE,
       (leaf) => new VisualCardWriterView(leaf, this.sessions, {
-        get: () => this.focusDimmingEnabled,
-        set: (enabled) => this.setFocusDimmingEnabled(enabled)
-      }, () => ({ action: this.cardDoubleClickAction, location: this.markdownOpenLocation, native: this.nativeCardEditor }))
+        get: (mode) => this.settingsData[this.focusKey(mode)] !== false,
+        set: (mode, enabled) => this.setFocusDimmingEnabled(mode, enabled)
+      }, () => ({
+        action: this.cardDoubleClickAction, location: this.markdownOpenLocation,
+        native: this.nativeCardEditor, linkLocation: this.internalLinkLocation
+      }), {
+        initial: initialCardMode(this.settingsData.cardMode, true),
+        remember: async (mode) => {
+          this.settingsData.cardMode = mode;
+          await this.saveData(this.settingsData);
+        }
+      })
     );
 
     this.addRibbonIcon("gallery-horizontal-end", "Open current note in Visual Card Writer", () => {
@@ -293,12 +315,11 @@ export default class VisualCardWriterPlugin extends Plugin {
     return file;
   }
 
-  private async setFocusDimmingEnabled(enabled: boolean): Promise<void> {
-    this.focusDimmingEnabled = enabled;
-    this.settingsData.focusDimmingEnabled = enabled;
+  private async setFocusDimmingEnabled(mode: CardMode, enabled: boolean): Promise<void> {
+    this.settingsData[this.focusKey(mode)] = enabled;
     for (const leaf of this.app.workspace.getLeavesOfType(CARD_VIEW_TYPE)) {
       if (leaf.view instanceof VisualCardWriterView) {
-        leaf.view.setFocusDimmingEnabled(enabled);
+        leaf.view.refreshFocusDimming();
       }
     }
     await this.saveData(this.settingsData);
