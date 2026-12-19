@@ -19,31 +19,39 @@ describe("section text blocks", () => {
     expect(parseDisclosureDocument(source, new Set(["card-0", "card-1"]))).toEqual(parseCardDocument(source));
   });
 
-  it("keeps zero or one block inline even when a section has subheadings", () => {
+  it("shows a single direct block before subheadings without creating empty cards", () => {
     const source = "# Root\nOne block\n## Empty\n### Child\nFirst\n\nSecond";
     const document = parseDisclosureDocument(source, new Set());
-    expect(document.cards[0].markdown).toBe("# Root\nOne block\n");
-    expect(document.cards[1].markdown).toBe("## Empty\n");
-    expect(document.cards.filter((card) => card.kind === "paragraph")).toHaveLength(2);
+    expect(document.cards.map(card => card.markdown)).toEqual([
+      "# Root", "One block", "## Empty\n", "### Child", "First", "Second"
+    ]);
+    expect(document.cards[0].children).toEqual(["card-0-line-1", "card-1"]);
   });
 
-  it("regroups an open section after edits reduce it to one block", () => {
+  it("keeps the remaining block separate after joining two paragraphs in an open section", () => {
     const source = "# Root\nOne\n\nTwo";
     expect(parseDisclosureDocument(source, new Set()).cards).toHaveLength(3);
-    expect(parseDisclosureDocument(source.replace("\n\n", "\n"), new Set()).cards).toHaveLength(1);
-    expect(parseDisclosureDocument(source, new Set(["card-0"]))).toEqual(parseCardDocument(source));
+    const joined = source.replace("\n\n", "\n");
+    const open = parseDisclosureDocument(joined, new Set());
+    expect(open.cards.map(card => card.markdown)).toEqual(["# Root", "One\nTwo"]);
+    expect(parseDisclosureDocument(joined, new Set(["card-0"]))).toEqual(parseCardDocument(joined));
   });
 
-  it("offers expansion only for two or more direct blocks, ignoring nested sections", () => {
+  it("offers expansion for any direct content, ignoring whitespace and nested sections", () => {
     const source = "# Empty\n## Single\nFirst\ncontinuation\n### Multiple\nOne\n\nTwo\n## Whitespace\n\n  \n\n";
-    expect([...getExpandableHeadingIds(source)]).toEqual(["card-2"]);
+    expect([...getExpandableHeadingIds(source)]).toEqual(["card-1", "card-2"]);
+  });
+
+  it.each(["![[image.png]]", "| A |\n|---|\n| B |", "Intro\n- One\n- Two"])("expands a single Markdown block intact (%j)", block => {
+    const source = `# Root\n\n${block}\n`;
+    const open = parseDisclosureDocument(source, new Set());
+    expect(open.cards.map(card => card.markdown)).toEqual(["# Root", block]);
+    expect(replaceCardFragment(source, open.cards[1], "Updated")).toBe("# Root\n\nUpdated\n");
   });
 
   it("updates eligibility when edits add, join, or remove blocks", () => {
     const drafts = ["# Root\nOne", "# Root\nOne\n\n", "# Root\nOne\n\nTwo", "# Root\nOne\nTwo", "# Root\n"];
-    expect(drafts.map((draft) => getExpandableHeadingIds(draft).has("card-0"))).toEqual([false, false, true, false, false]);
-    expect(getExpandableHeadingIds("# Root\nIntro\n- One\n- Two").size).toBe(0);
-    expect(getExpandableHeadingIds("# Root\nIntro\n\n- One\n- Two").size).toBe(1);
+    expect(drafts.map((draft) => getExpandableHeadingIds(draft).has("card-0"))).toEqual([true, true, true, true, false]);
   });
 
   it.each(["\n", "\r\n"])("groups tables, nested lists and callouts using empty lines (%j)", (eol) => {

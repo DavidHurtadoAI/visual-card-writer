@@ -10,7 +10,9 @@ export async function openCardInMarkdown(
   location: MarkdownOpenLocation,
   previous?: WorkspaceLeaf
 ): Promise<WorkspaceLeaf> {
+  // The user may have navigated to a different note in the original destination.
   const leaf = previous && previous !== source && workspace.getLeavesOfType("markdown").includes(previous)
+    && previous.getViewState().state?.file === file.path
     ? previous
     : location === "right"
       ? workspace.createLeafBySplit(source, "vertical", false)

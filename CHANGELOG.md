@@ -2,6 +2,20 @@
 
 All notable changes to Visual Card Writer will be documented here.
 
+## 0.4.0
+
+- Use Obsidian's native editor, introduced in 0.3.0, at the scale you choose. Edit an entire folded section including nested headings in Writing, or expand it to edit just its heading or an individual text block. The experimental editor remains on by default with a basic fallback.
+- Switch between two views of the same Markdown note. Structure keeps one card per heading and the whole tree visible. Writing gathers folded sections into readable, editable cards. Switching back restores folds and reveals the selected heading.
+- Start in Writing on a fresh install or Structure when upgrading with previous preferences and no saved mode. Toggle branch dimming independently in each mode. In Structure the selected heading and immediate children stay at full opacity, ancestors at 70% and other cards at 30%.
+- Separate even a single block from its heading in Writing. Only completely empty lines split text blocks. Consecutive lines stay together, including lists, tables and callouts. Alt-click an arrow to expand or collapse a whole branch.
+- Right-click to edit inside a card, open its source to the right, copy a link to the section, focus on a branch or expand and collapse it in Writing. Double-click preferences are unchanged.
+- Open internal links to notes, headings and attachments in a focused new tab by default or choose **Open to the right** under **Open internal links**.
+- Find matching cards, including text inside folded sections, with Ctrl/Cmd+F outside the editor. Cycle with Enter and Shift+Enter.
+- Frame all visible cards with **Zoom to fit** or a double-click on the background. **Focus on branch** frames a subtree and expands it in Writing.
+- Pan by dragging the background with the right mouse button. Middle-drag and Space+left-drag also work over cards. Show the grabbing hand only during panning.
+- Remember each note's mode, orientation, zoom, scroll position, selection and folds locally for the 50 most recent paths in the vault.
+- Reduce flicker when folding by keeping the canvas visible, reusing unchanged cards and preparing changed content before it appears.
+
 ## 0.3.0
 
 - Write directly in a card with Obsidian’s editor. Click the pencil or press Enter to use link suggestions, formatting shortcuts and Live Preview for tables, images, tasks and callouts.

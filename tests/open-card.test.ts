@@ -7,7 +7,7 @@ function setup() {
   const sourceState = vi.fn();
   const targetState = vi.fn().mockResolvedValue(undefined);
   const source = { setViewState: sourceState } as unknown as WorkspaceLeaf;
-  const target = { setViewState: targetState } as unknown as WorkspaceLeaf;
+  const target = { setViewState: targetState, getViewState: () => ({ state: { file: "Note.md" } }) } as unknown as WorkspaceLeaf;
   const workspace = {
     getLeavesOfType: vi.fn().mockReturnValue([]),
     getLeaf: vi.fn().mockReturnValue(target),
@@ -50,5 +50,13 @@ describe("opening cards in Obsidian", () => {
     const closed = {} as WorkspaceLeaf;
     expect(await openCardInMarkdown(api, source, file, 1, "right", closed)).toBe(target);
     expect(workspace.createLeafBySplit).toHaveBeenCalledOnce();
+  });
+
+  it("keeps a different note open if the destination was repurposed", async () => {
+    const { source, target, workspace, api, file } = setup();
+    const reused = { getViewState: () => ({ state: { file: "Other.md" } }) } as unknown as WorkspaceLeaf;
+    workspace.getLeavesOfType.mockReturnValue([reused]);
+    expect(await openCardInMarkdown(api, source, file, 3, "right", reused)).toBe(target);
+    expect(workspace.createLeafBySplit).toHaveBeenCalledWith(source, "vertical", false);
   });
 });

@@ -44,6 +44,16 @@ export class VisualCardWriterSettingTab extends PluginSettingTab {
         .onChange(async (value) => {
           await this.plugin.setMarkdownOpenLocation(value === "right" ? "right" : "tab");
         })); }
+    }, {
+      name: "Open internal links",
+      desc: "Choose where to open notes and attachments linked from a card. The destination gets focus.",
+      render: (setting) => { setting.addDropdown((dropdown) => dropdown
+        .addOption("tab", "New tab")
+        .addOption("right", "Open to the right")
+        .setValue(this.plugin.internalLinkLocation)
+        .onChange(async (value) => {
+          await this.plugin.setInternalLinkLocation(value === "right" ? "right" : "tab");
+        })); }
     }];
   }
 }
